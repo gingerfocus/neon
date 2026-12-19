@@ -5533,7 +5533,7 @@ dependencies = [
 
 [[package]]
 name = "neon"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "neon-kamio"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -5564,7 +5564,7 @@ dependencies = [
 
 [[package]]
 name = "neon-mcp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "neon-vault",
  "serde_json",
@@ -5573,7 +5573,7 @@ dependencies = [
 
 [[package]]
 name = "neon-typst"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jiff 0.2.46",
  "neon-vault",
@@ -5585,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "neon-vault"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jiff 0.2.46",
  "serde_json",
