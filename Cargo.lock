@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "neon"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -4517,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "neon-mcp"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "neon-vault",
  "serde_json",
@@ -4526,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "neon-vault"
-version = "0.3.0"
+version = "0.2.1"
 dependencies = [
  "jiff 0.2.46",
  "sha2 0.10.9",
