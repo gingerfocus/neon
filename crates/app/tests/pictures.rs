@@ -12,7 +12,7 @@ use gpui_kit::{
     px, size,
     test::TestWindowExt as _,
 };
-use neon::{library::Library, settings::Settings, workspace::Workspace};
+use neon::{library::Library, settings::Settings, welcome::Welcome, workspace::Workspace};
 use neon_vault::{NewAsset, NotePath, Vault};
 
 const REPORT: &str = "The transfer from [[Two bodies]] holds to about 0.1 % once the
@@ -96,8 +96,25 @@ fn main() {
             Some(keys),
         );
     }
+    welcome(&mut cx, &folder.join("welcome.png"));
     let empty = dir.path().join("Empty");
     picture(&mut cx, &empty, &folder.join("empty.png"), None, None, None);
+}
+
+/// The question at a first start.
+fn welcome(cx: &mut HeadlessAppContext, to: &Path) {
+    let suggested = std::env::home_dir().map(|home| home.join("Neon"));
+    let handle = cx
+        .open_window(size(px(520.), px(300.)), |window, cx| {
+            let view = cx.new(|_| Welcome::new(Settings::default(), suggested));
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        })
+        .unwrap();
+    cx.capture_screenshot(handle.into())
+        .unwrap()
+        .save(to)
+        .unwrap();
+    println!("wrote {}", to.display());
 }
 
 /// A word changed and half a command typed.

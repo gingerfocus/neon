@@ -1,11 +1,16 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use neon::settings::Settings;
+use neon_vault::Vault;
 
 const USAGE: &str = "usage: neon [--vault <folder>]
 
-Opens a folder of Markdown notes. Without --vault, it is $NEON_VAULT, the vault
-opened last with File > Open Vault, or ~/Neon.";
+Opens your vault, a folder of Markdown notes. The first start asks which folder it is.
+--vault chooses another one from now on, like File > Open Vault. Agents that use
+neon-mcp get the same vault.";
 
 fn main() -> ExitCode {
     let mut given = None;
@@ -27,22 +32,28 @@ fn main() -> ExitCode {
             _ => return usage_error(&format!("unknown argument {}", arg.to_string_lossy())),
         }
     }
-    let settings = Settings::load();
-    let Some(folder) = given
-        .or_else(neon_vault::folder_from_environment)
-        .or_else(|| settings.vault())
-        .or_else(neon_vault::default_folder)
-    else {
-        eprintln!("neon: no vault: pass --vault, set NEON_VAULT, or set HOME");
+    let mut settings = Settings::load();
+    if let Some(folder) = given
+        && let Err(message) = choose(&folder, &mut settings)
+    {
+        eprintln!("neon: {message}");
         return ExitCode::FAILURE;
-    };
-    match neon::run(&folder, settings) {
+    }
+    match neon::run(settings) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("neon: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Makes `folder` the vault, so that agents and later starts use it too.
+fn choose(folder: &Path, settings: &mut Settings) -> Result<(), String> {
+    let vault = Vault::open(folder).map_err(|error| error.to_string())?;
+    settings
+        .set_vault(vault.root())
+        .map_err(|error| format!("could not remember the vault: {error}"))
 }
 
 fn usage_error(message: &str) -> ExitCode {

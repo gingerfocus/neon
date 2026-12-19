@@ -19,6 +19,10 @@ const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const TTL_MS: u64 = 3_600_000;
 const CACHE_SCOPE: &str = "public";
 
+/// Finds the vault, or says why there is none. It is asked at each tool call, so
+/// the server follows the user to another vault.
+pub type Find<'a> = dyn Fn() -> Result<Vault, String> + 'a;
+
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -57,7 +61,7 @@ fn method_not_found(method: &str) -> Failure {
 }
 
 /// The reply to one line of input, or `None` when the line gets no reply.
-pub fn handle(vault: &Vault, line: &[u8]) -> Option<Value> {
+pub fn handle(vault: &Find, line: &[u8]) -> Option<Value> {
     if line.trim_ascii().is_empty() {
         return None;
     }
@@ -96,7 +100,7 @@ pub fn handle(vault: &Vault, line: &[u8]) -> Option<Value> {
     })
 }
 
-fn request(vault: &Vault, message: &Map<String, Value>) -> Result<Value, Failure> {
+fn request(vault: &Find, message: &Map<String, Value>) -> Result<Value, Failure> {
     if message.get("jsonrpc") != Some(&json!("2.0")) {
         return Err(Failure::new(
             INVALID_REQUEST,
@@ -123,7 +127,7 @@ fn request(vault: &Vault, message: &Map<String, Value>) -> Result<Value, Failure
 }
 
 fn modern(
-    vault: &Vault,
+    vault: &Find,
     method: &str,
     params: &Map<String, Value>,
     meta: &Value,
@@ -162,7 +166,7 @@ fn modern(
     Ok(complete(result))
 }
 
-fn legacy(vault: &Vault, method: &str, params: &Map<String, Value>) -> Result<Value, Failure> {
+fn legacy(vault: &Find, method: &str, params: &Map<String, Value>) -> Result<Value, Failure> {
     match method {
         "initialize" => {
             let requested = params.get("protocolVersion").and_then(Value::as_str);
@@ -186,7 +190,7 @@ fn legacy(vault: &Vault, method: &str, params: &Map<String, Value>) -> Result<Va
     }
 }
 
-fn call_tool(vault: &Vault, params: &Map<String, Value>) -> Result<Value, Failure> {
+fn call_tool(vault: &Find, params: &Map<String, Value>) -> Result<Value, Failure> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -197,7 +201,11 @@ fn call_tool(vault: &Vault, params: &Map<String, Value>) -> Result<Value, Failur
         Some(Value::Object(arguments)) => arguments,
         Some(_) => return Err(invalid_params("arguments must be an object")),
     };
-    tools::call(vault, name, arguments)
+    let vault = match vault() {
+        Ok(vault) => vault,
+        Err(message) => return Ok(tools::failed(&message)),
+    };
+    tools::call(&vault, name, arguments)
         .ok_or_else(|| invalid_params(format!("Unknown tool: {name}")))
 }
 
@@ -229,7 +237,7 @@ mod tests {
     fn vault_reply(line: &[u8]) -> Option<Value> {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::open(dir.path()).unwrap();
-        handle(&vault, line)
+        handle(&|| Ok(vault.clone()), line)
     }
 
     fn reply(message: &Value) -> Value {
@@ -298,7 +306,7 @@ mod tests {
         let call = json!({"jsonrpc": "2.0", "method": "tools/call", "params": {
             "name": "publish", "arguments": {"title": "A", "body": "b", "agent": "c"},
         }});
-        assert!(handle(&vault, call.to_string().as_bytes()).is_none());
+        assert!(handle(&|| Ok(vault.clone()), call.to_string().as_bytes()).is_none());
         assert!(vault.list().unwrap().is_empty());
     }
 
@@ -458,5 +466,16 @@ mod tests {
         assert_eq!(reply["result"]["resultType"], "complete");
         assert_eq!(reply["result"]["isError"], false);
         assert_eq!(reply["result"]["content"][0]["text"], "No notes match.");
+    }
+
+    #[test]
+    fn a_tool_call_without_a_vault_says_what_to_do() {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list"}});
+        let none = || Err("No vault is chosen yet.".to_owned());
+        let reply = handle(&none, line.to_string().as_bytes()).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let text = &reply["result"]["content"][0]["text"];
+        assert_eq!(text, "No vault is chosen yet.");
     }
 }

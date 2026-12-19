@@ -6,6 +6,7 @@
 //! [`Revision`] they were based on.
 
 mod arrange;
+mod chosen;
 mod error;
 mod front_matter;
 mod inbox;
@@ -15,9 +16,10 @@ mod path;
 mod vault;
 
 pub use arrange::Moved;
+pub use chosen::{chosen_vault, settings_file};
 pub use error::{Error, Result};
 pub use inbox::{INBOX, InboxItem, NewAsset, Provenance};
 pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution};
 pub use link::{Link, links};
 pub use path::{FolderPath, NotePath};
-pub use vault::{Entry, Note, Revision, Vault, default_folder, folder_from_environment};
+pub use vault::{Entry, Note, Revision, Vault};

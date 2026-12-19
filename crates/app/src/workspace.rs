@@ -30,6 +30,7 @@ use crate::{
     settings::Settings,
     sidebar::{Item, Sidebar, SidebarEvent},
     watch::watch,
+    welcome::Welcome,
 };
 
 gpui_kit::actions!(
@@ -586,9 +587,12 @@ fn tidy(name: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Opens the vault in a window and runs until the user quits.
-pub fn run(folder: &Path, settings: Settings) -> neon_vault::Result<()> {
-    let library = Library::open(folder)?;
+/// Opens the vault in a window, or asks for one if there is none, and runs until the user quits.
+pub fn run(settings: Settings) -> neon_vault::Result<()> {
+    let library = settings
+        .vault()
+        .map(|folder| Library::open(&folder))
+        .transpose()?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
@@ -606,14 +610,44 @@ pub fn run(folder: &Path, settings: Settings) -> neon_vault::Result<()> {
                 KeyBinding::new("cmd-w", Quit, None),
             ]);
             cx.set_menus(menus(settings.vim()));
-            show(library, settings, cx);
+            match library {
+                Some(library) => show(library, settings, cx),
+                None => ask_for_vault(settings, cx),
+            }
             cx.activate(true);
         });
     Ok(())
 }
 
+/// Opens the window that asks for a vault. Closing it without an answer quits.
+fn ask_for_vault(settings: Settings, cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(520.), px(300.)),
+            cx,
+        ))),
+        is_resizable: false,
+        titlebar: Some(TitlebarOptions {
+            title: Some("Welcome to Neon".into()),
+            ..TitlebarOptions::default()
+        }),
+        ..WindowOptions::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        Theme::sync_system_appearance(Some(window), cx);
+        window.on_window_should_close(cx, |_, cx| {
+            cx.quit();
+            true
+        });
+        let home = std::env::home_dir();
+        cx.new(|_| Welcome::new(settings, home.map(|home| home.join("Neon"))))
+    })
+    .detach_and_log_err(cx);
+}
+
 /// Opens a window on a vault.
-fn show(library: Library, settings: Settings, cx: &mut App) {
+pub(crate) fn show(library: Library, settings: Settings, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
