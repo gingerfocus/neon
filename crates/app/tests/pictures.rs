@@ -7,7 +7,7 @@
 use std::{path::Path, sync::Arc};
 
 use gpui_kit::{
-    AppContext as _, Entity, HeadlessAppContext,
+    App, AppContext as _, Entity, HeadlessAppContext, Window,
     component::{Theme, ThemeMode},
     px, size,
     test::TestWindowExt as _,
@@ -66,6 +66,7 @@ fn main() {
             &folder.join(format!("{name}.png")),
             Some(&report),
             None,
+            Some(open_folders),
         );
     }
     cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
@@ -75,19 +76,43 @@ fn main() {
         &folder.join("conflict.png"),
         Some(&report),
         Some("Changed by an agent.\n"),
+        Some(open_folders),
+    );
+    picture(
+        &mut cx,
+        &root,
+        &folder.join("naming.png"),
+        Some(&report),
+        None,
+        Some(name_in_folder),
     );
     let empty = dir.path().join("Empty");
-    picture(&mut cx, &empty, &folder.join("empty.png"), None, None);
+    picture(&mut cx, &empty, &folder.join("empty.png"), None, None, None);
+}
+
+/// Opens the folders down to the deepest one, so the tree is three levels deep.
+fn open_folders(window: &mut Window, cx: &mut App) {
+    for path in ["Projects", "Projects/Orbits", "Projects/Orbits/drafts"] {
+        window.click(format!("folder:{path}"), cx);
+    }
+}
+
+/// Opens the folders, then asks for a new note in the deepest one from the keyboard.
+fn name_in_folder(window: &mut Window, cx: &mut App) {
+    open_folders(window, cx);
+    window.press("n", cx);
+    window.input("Second draft", cx);
 }
 
 /// Opens the vault, shows `open`, and if `theirs` is given, types something and
-/// lets another program write the file.
+/// lets another program write the file. `then` runs last, on the drawn window.
 fn picture(
     cx: &mut HeadlessAppContext,
     root: &Path,
     to: &Path,
     open: Option<&NotePath>,
     theirs: Option<&str>,
+    then: Option<fn(&mut Window, &mut App)>,
 ) {
     let library = Library::open(root).unwrap();
     let mut made: Option<Entity<Workspace>> = None;
@@ -117,6 +142,11 @@ fn picture(
         .unwrap();
     }
     cx.run_until_parked();
+    if let Some(then) = then {
+        cx.update_window(handle.into(), |_, window, cx| then(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
     cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
         .unwrap();
     cx.capture_screenshot(handle.into())
@@ -140,8 +170,12 @@ fn fill(root: &Path) -> NotePath {
         };
         vault.publish(&asset).unwrap().0
     };
-    for project in ["Orbits", "Atlas", "Grant renewal"] {
-        vault.create_project(project).unwrap();
+    for folder in [
+        "Projects/Orbits/drafts",
+        "Projects/Atlas",
+        "Projects/Grant renewal",
+    ] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
     }
     for note in [
         "Projects/Orbits/Two bodies.md",

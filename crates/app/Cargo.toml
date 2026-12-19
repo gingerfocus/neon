@@ -17,6 +17,7 @@ futures-util = { version = "0.3", default-features = false }
 lsp-types = "=0.97.0"
 neon-vault.workspace = true
 notify = "9"
+trash = "5.4.2"
 
 # Compiles shaders at launch, so building does not need the full Xcode.
 [target.'cfg(target_os = "macos")'.dependencies]

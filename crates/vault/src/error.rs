@@ -17,7 +17,7 @@ pub enum Error {
         current: Revision,
     },
     NotUtf8(NotePath),
-    /// A title, project or source name that cannot be used as a file name or link.
+    /// A title, agent or source name that cannot be used as a file name or link.
     InvalidName(String),
     /// The note was not published by an agent, so an agent may not change it.
     NotAsset(NotePath),

@@ -1,4 +1,4 @@
-//! Neon's window: an inbox and projects on the left, a Markdown editor on the right.
+//! Neon's window: an inbox and a file tree on the left, a Markdown editor on the right.
 
 mod document;
 pub mod library;

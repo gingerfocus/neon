@@ -318,7 +318,7 @@ impl Pane {
     }
 
     /// Forgets the note: the empty state shows, and the pane says so.
-    fn close_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.document = None;
         self.current.replace(None);
         self.edited = false;
@@ -469,7 +469,7 @@ impl Pane {
         self.relink_now(cx);
     }
 
-    fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |state, cx| state.focus(window, cx));
     }
 

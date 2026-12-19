@@ -6,19 +6,19 @@ A fast, native Markdown vault for researchers who work with AI agents.
 Neon is a plain folder of Markdown notes that link to each other with
 Obsidian-style `[[wikilinks]]`. Agents attach over MCP, query the notes and
 publish what they make to an inbox. You read it, edit it and file it in a
-project.
+folder.
 
 - **The files are the only state.** No database and no import. Obsidian, git and
   your shell can use the same folder.
 - **Nothing is overwritten by surprise.** A write names the revision it was based
   on, and fails if the note has changed since.
 - **Agents publish, you decide.** New work lands in `Inbox/`. Moving it to
-  `Projects/<name>/` is yours to do, and links keep working when you do.
+  a folder of yours is up to you, and links are rewritten when they need to be.
 
 Neon was a code editor written in Zig until v0.1.2. Version 0.2.0 is a rewrite in
 Rust; the old editor is kept at the `v0.1.2` tag.
 
-![The inbox, projects and an open report](./etc/branding/screenshot.png)
+![The inbox, the file tree and an open report](./etc/branding/screenshot.png)
 
 ## Install
 
@@ -35,17 +35,20 @@ neon --vault ~/Neon
 | Key | What it does |
 |---|---|
 | ⌘N | New note; `Folder/Name` puts it in a folder |
+| ⇧⌘E | Move between the files and the text |
 | ⌘-click or ⌘↩ | Follow a `[[link]]` or web address; a link to no note makes the note |
 | `[[` | Complete a note's name |
 | ⌃⌘← and ⌃⌘→ | Back and forward |
 | ⌘S | Save now; notes also save a second after you stop typing |
+
+In the files, arrow keys or `h` `j` `k` `l` move around, ↩ opens, `r` renames, `n`
+makes a note, `⇧N` a folder, and ⌘⌫ moves to the Trash. Drag to move, or right-click.
 
 ## Folders
 
 | Folder | What it holds |
 |---|---|
 | `Inbox/` | Work that agents published and you have not filed yet |
-| `Projects/<name>/` | One project |
 | Anywhere else | Your notes, however you like to keep them |
 
 An agent's document is a normal note. Its front matter says who made it, when, and
@@ -65,7 +68,7 @@ Any MCP client that starts a local server over stdio works the same way. Without
 | `search` | Finds notes containing every word |
 | `read` | Returns a note and its revision |
 | `links` | Shows links out, links in, and links that lead nowhere |
-| `list` | Shows the inbox, projects and folders |
+| `list` | Shows the inbox and the folders |
 | `publish` | Puts a new document in the inbox |
 | `update` | Replaces the body of a document an agent published |
 
@@ -73,7 +76,7 @@ Any MCP client that starts a local server over stdio works the same way. Without
 
 | Crate | What it is |
 |---|---|
-| `crates/vault` | Notes on disk, wikilinks, backlinks, search, the inbox and projects |
+| `crates/vault` | Notes on disk, wikilinks, backlinks, search, moves and the inbox |
 | `crates/mcp` | `neon-mcp`, the MCP server |
 | `crates/app` | `neon`, the window |
 

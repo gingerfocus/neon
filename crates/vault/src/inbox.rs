@@ -1,19 +1,11 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    io::{self, ErrorKind},
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::{collections::HashSet, time::SystemTime};
 
 use jiff::Timestamp;
 
-use crate::{Entry, Error, NotePath, Result, Revision, Vault, front_matter};
+use crate::{Error, NotePath, Result, Revision, Vault, front_matter};
 
 /// The folder where agents' work arrives.
 pub const INBOX: &str = "Inbox";
-/// The folder whose subfolders are projects.
-pub const PROJECTS: &str = "Projects";
 
 /// Longest file stem, in bytes, that a title may become.
 const MAX_NAME: usize = 120;
@@ -52,14 +44,6 @@ pub struct InboxItem {
     pub arrived: SystemTime,
     /// `None` for a note that no agent published.
     pub provenance: Option<Provenance>,
-}
-
-/// A direct subfolder of `Projects/`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Project {
-    pub name: String,
-    /// Every note in it, at any depth, sorted by path.
-    pub notes: Vec<Entry>,
 }
 
 impl Provenance {
@@ -182,83 +166,6 @@ impl Vault {
         items.sort_by(|a, b| b.arrived.cmp(&a.arrived).then_with(|| a.path.cmp(&b.path)));
         Ok(items)
     }
-
-    /// Every project, sorted by name ignoring case. Empty ones are included.
-    pub fn projects(&self) -> Result<Vec<Project>> {
-        let dir = self.projects_dir();
-        if !plain_folder(&dir)? {
-            return Ok(Vec::new());
-        }
-        let prefix = format!("{PROJECTS}/");
-        let mut notes: HashMap<String, Vec<Entry>> = HashMap::new();
-        for entry in self.list()? {
-            let owner = entry
-                .path
-                .as_str()
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.split_once('/'))
-                .map(|(project, _)| project.to_string());
-            if let Some(project) = owner {
-                notes.entry(project).or_default().push(entry);
-            }
-        }
-        let mut projects = Vec::new();
-        for item in fs::read_dir(&dir).map_err(io_at(&dir))? {
-            let Some(item) = present(item, &dir)? else {
-                continue;
-            };
-            let Ok(name) = item.file_name().into_string() else {
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
-            }
-            let Some(kind) = present(item.file_type(), &dir)? else {
-                continue;
-            };
-            if kind.is_dir() {
-                let notes = notes.remove(&name).unwrap_or_default();
-                projects.push(Project { name, notes });
-            }
-        }
-        projects.sort_by_key(|project| (project.name.to_lowercase(), project.name.clone()));
-        Ok(projects)
-    }
-
-    /// Makes an empty project. Succeeds if it already exists.
-    pub fn create_project(&self, name: &str) -> Result<()> {
-        let name = project_name(name)?;
-        let dir = self.projects_dir();
-        ensure_folder(&dir)?;
-        let folder = find_project(&dir, name)?.unwrap_or_else(|| name.to_string());
-        ensure_folder(&dir.join(folder))
-    }
-
-    /// Moves a note into a project and returns its new path. Never replaces a file.
-    pub fn place(&self, path: &NotePath, project: &str) -> Result<NotePath> {
-        let name = project_name(project)?;
-        let dir = self.projects_dir();
-        let existing = if plain_folder(&dir)? {
-            find_project(&dir, name)?
-        } else {
-            None
-        };
-        let Some(folder) = existing else {
-            return Err(Error::InvalidName(project.to_string()));
-        };
-        if !plain_folder(&dir.join(&folder))? {
-            return Err(Error::InvalidName(project.to_string()));
-        }
-        let dest = NotePath::new(format!("{PROJECTS}/{folder}/{}.md", path.name()))?;
-        if dest != *path {
-            self.rename(path, &dest)?;
-        }
-        Ok(dest)
-    }
-
-    fn projects_dir(&self) -> PathBuf {
-        self.root().join(PROJECTS)
-    }
 }
 
 /// The body as stored in an asset: no leading blank lines, and exactly one
@@ -377,84 +284,10 @@ fn cut(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// A project name as given, trimmed, if it is one visible folder name.
-fn project_name(name: &str) -> Result<&str> {
-    let trimmed = name.trim();
-    let valid = !trimmed.is_empty()
-        && trimmed.len() <= MAX_NAME
-        && !trimmed.starts_with('.')
-        && !trimmed.contains(['/', '\\'])
-        && !trimmed.chars().any(char::is_control);
-    if valid {
-        Ok(trimmed)
-    } else {
-        Err(Error::InvalidName(name.to_string()))
-    }
-}
-
-/// The name on disk of the project called `name`, ignoring case. An exact
-/// match wins over one that differs only in case.
-fn find_project(dir: &Path, name: &str) -> Result<Option<String>> {
-    let wanted = name.to_lowercase();
-    let mut matches = Vec::new();
-    for item in fs::read_dir(dir).map_err(io_at(dir))? {
-        let Some(item) = present(item, dir)? else {
-            continue;
-        };
-        if let Ok(found) = item.file_name().into_string()
-            && found.to_lowercase() == wanted
-        {
-            matches.push(found);
-        }
-    }
-    matches.sort();
-    Ok(matches
-        .iter()
-        .find(|found| found.as_str() == name)
-        .or(matches.first())
-        .cloned())
-}
-
-/// Whether `path` is a real folder. `false` when nothing is there. A symbolic
-/// link or any other kind of file is an error, so it is never followed.
-fn plain_folder(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Ok(true),
-        Ok(_) => Err(Error::Io(
-            path.to_path_buf(),
-            io::Error::new(ErrorKind::InvalidInput, "not a plain folder"),
-        )),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(io_at(path)(error)),
-    }
-}
-
-/// Makes `path` a real folder if nothing is there, and checks that it is one.
-fn ensure_folder(path: &Path) -> Result<()> {
-    if plain_folder(path)? {
-        return Ok(());
-    }
-    match fs::create_dir(path) {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(io_at(path)(error)),
-        _ => plain_folder(path).map(|_| ()),
-    }
-}
-
-fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
-    move |error| Error::Io(path.to_path_buf(), error)
-}
-
-/// Treats an entry that vanished during a walk as absent rather than as an error.
-fn present<T>(result: io::Result<T>, path: &Path) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::Io(path.to_path_buf(), error)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use std::os::unix::fs::symlink;
 
     use tempfile::TempDir;
@@ -729,8 +562,8 @@ mod tests {
             file(&dir, "Inbox/Draft.md").replacen("neon: asset\n", "neon: asset\ntags: kept\n", 1);
         fs::write(dir.path().join("Inbox/Draft.md"), &edited).expect("write");
 
-        vault.create_project("Orbits").expect("project");
-        let moved = vault.place(&path, "Orbits").expect("place");
+        let moved = NotePath::new(format!("Orbits/{}.md", path.name())).expect("path");
+        vault.rename(&path, &moved).expect("move");
         let base = vault.read(&moved).expect("read").revision;
         let revision = vault
             .update_asset(&moved, "Second version", &base)
@@ -859,186 +692,5 @@ mod tests {
         let (dir, vault) = open();
         write(&dir, "Elsewhere.md", "---\nneon: asset\n---\n");
         assert!(vault.inbox().expect("inbox").is_empty());
-    }
-
-    #[test]
-    fn projects_are_sorted_ignoring_case_and_include_empty_ones() {
-        let (dir, vault) = open();
-        write(&dir, "Projects/beta/one.md", "x");
-        write(&dir, "Projects/Alpha/deep/er/two.md", "x");
-        fs::create_dir_all(dir.path().join("Projects/empty")).expect("empty");
-        fs::create_dir_all(dir.path().join("Projects/.hidden")).expect("hidden");
-        write(&dir, "Projects/loose.md", "not in a project");
-        let projects = vault.projects().expect("projects");
-        let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["Alpha", "beta", "empty"]);
-        assert_eq!(projects[0].notes.len(), 1);
-        assert_eq!(
-            projects[0].notes[0].path,
-            note("Projects/Alpha/deep/er/two.md")
-        );
-        assert!(projects[2].notes.is_empty());
-    }
-
-    #[test]
-    fn a_missing_projects_folder_gives_no_projects() {
-        let (_dir, vault) = open();
-        assert!(vault.projects().expect("projects").is_empty());
-    }
-
-    #[test]
-    fn projects_skip_symlinks_and_refuse_a_linked_projects_folder() {
-        let (dir, outside) = (
-            tempfile::tempdir().expect("dir"),
-            tempfile::tempdir().expect("out"),
-        );
-        let vault = Vault::open(dir.path()).expect("open");
-        fs::create_dir_all(outside.path().join("Real")).expect("real");
-        fs::create_dir_all(dir.path().join("Projects")).expect("projects");
-        symlink(
-            outside.path().join("Real"),
-            dir.path().join("Projects/Link"),
-        )
-        .expect("link");
-        let names: Vec<String> = vault
-            .projects()
-            .expect("projects")
-            .into_iter()
-            .map(|p| p.name)
-            .collect();
-        assert!(names.is_empty());
-
-        fs::remove_dir_all(dir.path().join("Projects")).expect("remove");
-        symlink(outside.path(), dir.path().join("Projects")).expect("link projects");
-        assert!(vault.projects().is_err());
-    }
-
-    #[test]
-    fn create_project_makes_the_folder_and_is_idempotent() {
-        let (dir, vault) = open();
-        vault.create_project("  Orbits  ").expect("create");
-        vault.create_project("Orbits").expect("again");
-        assert!(dir.path().join("Projects/Orbits").is_dir());
-        let names: Vec<String> = vault
-            .projects()
-            .expect("projects")
-            .into_iter()
-            .map(|p| p.name)
-            .collect();
-        assert_eq!(names, ["Orbits"]);
-    }
-
-    #[test]
-    fn a_case_variant_of_an_existing_project_is_that_project() {
-        let (dir, vault) = open();
-        vault.create_project("Orbits").expect("create");
-        vault.create_project("ORBITS").expect("variant");
-        let names: Vec<String> = vault
-            .projects()
-            .expect("projects")
-            .into_iter()
-            .map(|p| p.name)
-            .collect();
-        assert_eq!(names, ["Orbits"]);
-        let (path, _) = vault.publish(&asset("Moon", "Body")).expect("publish");
-        let moved = vault.place(&path, "orbits").expect("place");
-        assert_eq!(moved, note("Projects/Orbits/Moon.md"));
-        assert!(dir.path().join("Projects/Orbits/Moon.md").is_file());
-    }
-
-    #[test]
-    fn project_names_must_be_one_visible_component() {
-        let (_dir, vault) = open();
-        let long = "x".repeat(121);
-        for name in [
-            "",
-            "   ",
-            ".hidden",
-            "a/b",
-            "a\\b",
-            "tab\tname",
-            "new\nline",
-            long.as_str(),
-        ] {
-            let error = vault.create_project(name).expect_err(name);
-            assert!(matches!(error, Error::InvalidName(_)), "{name:?}");
-        }
-        vault
-            .create_project(&"x".repeat(120))
-            .expect("120 bytes is fine");
-    }
-
-    #[test]
-    fn place_moves_a_note_into_an_existing_project() {
-        let (dir, vault) = open();
-        vault.create_project("Orbits").expect("create");
-        let (path, _) = vault.publish(&asset("Moon", "Body")).expect("publish");
-        let moved = vault.place(&path, "Orbits").expect("place");
-        assert_eq!(moved, note("Projects/Orbits/Moon.md"));
-        assert!(!dir.path().join("Inbox/Moon.md").exists());
-        assert_eq!(vault.place(&moved, "Orbits").expect("again"), moved);
-    }
-
-    #[test]
-    fn place_needs_an_existing_project() {
-        let (_dir, vault) = open();
-        let (path, _) = vault.publish(&asset("Moon", "Body")).expect("publish");
-        let error = vault.place(&path, "Missing").expect_err("missing");
-        assert!(matches!(error, Error::InvalidName(ref name) if name == "Missing"));
-        let error = vault.place(&path, "../Up").expect_err("invalid");
-        assert!(matches!(error, Error::InvalidName(_)));
-    }
-
-    #[test]
-    fn place_never_replaces_a_different_note() {
-        let (dir, vault) = open();
-        vault.create_project("Orbits").expect("create");
-        let (path, _) = vault.publish(&asset("Moon", "Body")).expect("publish");
-        // Written behind the vault's back, after the name was checked.
-        write(&dir, "Projects/Orbits/Moon.md", "already here");
-        let error = vault.place(&path, "Orbits").expect_err("exists");
-        assert!(matches!(error, Error::Exists(_)));
-        assert_eq!(file(&dir, "Projects/Orbits/Moon.md"), "already here");
-        assert!(dir.path().join(path.as_str()).is_file());
-    }
-
-    #[test]
-    fn a_symlinked_project_is_refused_and_nothing_is_written_outside() {
-        let (dir, outside) = (
-            tempfile::tempdir().expect("dir"),
-            tempfile::tempdir().expect("out"),
-        );
-        let vault = Vault::open(dir.path()).expect("open");
-        fs::create_dir_all(dir.path().join("Projects")).expect("projects");
-        symlink(outside.path(), dir.path().join("Projects/Evil")).expect("link");
-        let (path, _) = vault.publish(&asset("Escape", "Body")).expect("publish");
-
-        assert!(vault.create_project("Evil").is_err());
-        assert!(vault.place(&path, "Evil").is_err());
-        assert!(vault.place(&path, "evil").is_err());
-        assert!(fs::read_dir(outside.path()).expect("read").next().is_none());
-        assert!(dir.path().join(path.as_str()).is_file());
-    }
-
-    #[test]
-    fn a_project_that_is_a_file_is_an_error() {
-        let (dir, vault) = open();
-        write(&dir, "Projects/Notes", "a file");
-        assert!(vault.create_project("Notes").is_err());
-        let (path, _) = vault.publish(&asset("Plan", "Body")).expect("publish");
-        assert!(vault.place(&path, "Notes").is_err());
-        assert_eq!(file(&dir, "Projects/Notes"), "a file");
-    }
-
-    #[test]
-    fn a_linked_projects_folder_is_refused_for_writing() {
-        let (dir, outside) = (
-            tempfile::tempdir().expect("dir"),
-            tempfile::tempdir().expect("out"),
-        );
-        let vault = Vault::open(dir.path()).expect("open");
-        symlink(outside.path(), dir.path().join("Projects")).expect("link");
-        assert!(vault.create_project("Orbits").is_err());
-        assert!(fs::read_dir(outside.path()).expect("read").next().is_none());
     }
 }

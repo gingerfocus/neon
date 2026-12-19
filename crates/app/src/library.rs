@@ -3,8 +3,7 @@
 use std::{collections::HashMap, fs, io, ops::Range, path::Path};
 
 use neon_vault::{
-    Entry, Error, INBOX, InboxItem, Names, NotePath, PROJECTS, Project, Resolution, Result, Vault,
-    links,
+    Entry, Error, FolderPath, INBOX, InboxItem, Names, NotePath, Resolution, Result, Vault, links,
 };
 
 /// The open vault and what was last read from it.
@@ -16,9 +15,10 @@ pub struct Library {
 /// The vault's contents at one moment, without the notes' text.
 pub struct Contents {
     inbox: Vec<InboxItem>,
-    projects: Vec<Project>,
-    /// Notes outside the inbox and projects, sorted by path.
-    others: Vec<Entry>,
+    /// Notes outside the inbox, sorted by path.
+    notes: Vec<Entry>,
+    /// Folders outside the inbox, empty ones included, sorted by path.
+    folders: Vec<FolderPath>,
     names: Names,
 }
 
@@ -43,11 +43,10 @@ pub struct Span {
 }
 
 impl Library {
-    /// Opens a vault, making the folder, `Inbox/` and `Projects/` if needed.
+    /// Opens a vault, making the folder and `Inbox/` if needed.
     pub fn open(root: &Path) -> Result<Self> {
         let vault = Vault::open(root)?;
         ensure_folder(&vault, INBOX)?;
-        ensure_folder(&vault, PROJECTS)?;
         let contents = Contents::read(&vault)?;
         Ok(Self { vault, contents })
     }
@@ -60,12 +59,14 @@ impl Library {
         &self.contents.inbox
     }
 
-    pub fn projects(&self) -> &[Project] {
-        &self.contents.projects
+    /// Notes outside the inbox, sorted by path.
+    pub fn notes(&self) -> &[Entry] {
+        &self.contents.notes
     }
 
-    pub fn others(&self) -> &[Entry] {
-        &self.contents.others
+    /// Folders outside the inbox, empty ones included, sorted by path.
+    pub fn folders(&self) -> &[FolderPath] {
+        &self.contents.folders
     }
 
     /// Reads the vault again. Returns whether anything listed changed.
@@ -78,8 +79,8 @@ impl Library {
     pub fn replace(&mut self, fresh: Contents) -> bool {
         let old = &self.contents;
         let changed = fresh.inbox != old.inbox
-            || fresh.projects != old.projects
-            || fresh.others != old.others
+            || fresh.notes != old.notes
+            || fresh.folders != old.folders
             || fresh.names.paths() != old.names.paths();
         self.contents = fresh;
         changed
@@ -128,31 +129,22 @@ fn ensure_folder(vault: &Vault, name: &str) -> Result<()> {
 
 impl Contents {
     pub fn read(vault: &Vault) -> Result<Self> {
-        let entries = vault.list()?;
+        let (entries, folders) = vault.scan()?;
+        let inbox = FolderPath::new(INBOX)?;
         Ok(Self {
             inbox: vault.inbox()?,
-            projects: vault.projects()?,
-            others: entries
+            notes: entries
                 .iter()
-                .filter(|entry| is_other(entry.path.as_str()))
+                .filter(|entry| !inbox.holds(entry.path.as_str()))
                 .cloned()
+                .collect(),
+            folders: folders
+                .into_iter()
+                .filter(|folder| !inbox.holds(folder.as_str()))
                 .collect(),
             names: Names::new(entries.into_iter().map(|entry| entry.path).collect()),
         })
     }
-}
-
-/// Whether a note belongs in the sidebar's "others": not under `Inbox/`, and not
-/// under a project. A note directly in `Projects/` belongs to no project.
-fn is_other(path: &str) -> bool {
-    let in_inbox = path
-        .strip_prefix(INBOX)
-        .is_some_and(|rest| rest.starts_with('/'));
-    let in_project = path
-        .strip_prefix(PROJECTS)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|rest| rest.contains('/'));
-    !in_inbox && !in_project
 }
 
 fn follow_in(
@@ -473,22 +465,11 @@ mod tests {
     }
 
     #[test]
-    fn other_folders_are_not_others() {
-        assert!(!is_other("Inbox/a.md"));
-        assert!(!is_other("Projects/Orbits/a.md"));
-        assert!(is_other("Projects/a.md"));
-        assert!(is_other("Topics/a.md"));
-        assert!(is_other("Inboxes/a.md"));
-        assert!(is_other("a.md"));
-    }
-
-    #[test]
-    fn open_creates_inbox_and_projects() {
+    fn open_creates_the_inbox() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
         assert!(dir.path().join("Inbox").is_dir());
-        assert!(dir.path().join("Projects").is_dir());
-        assert!(library.inbox().is_empty());
+        assert!(library.inbox().is_empty() && library.folders().is_empty());
     }
 
     #[test]
@@ -501,32 +482,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_refuses_a_symlink_named_projects() {
+    fn open_refuses_a_symlink_named_inbox() {
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
-        symlink(elsewhere.path(), dir.path().join("Projects")).unwrap();
+        symlink(elsewhere.path(), dir.path().join("Inbox")).unwrap();
         let error = Library::open(dir.path()).err().expect("open should refuse");
         assert!(matches!(error, Error::Io(..)), "{error:?}");
     }
 
     #[test]
-    fn open_lists_only_notes_outside_inbox_and_projects_as_others() {
+    fn the_inbox_is_apart_from_the_notes_and_folders() {
         let dir = tempfile::tempdir().unwrap();
-        for note in [
-            "Loose.md",
-            "Inbox/a.md",
-            "Projects/Orbits/n.md",
-            "Projects/top.md",
-            "Topics/x.md",
-        ] {
+        for note in ["Loose.md", "Inbox/Sub/a.md", "Inboxes/x.md", "A/B/y.md"] {
             let file = dir.path().join(note);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, "text").unwrap();
         }
+        fs::create_dir(dir.path().join("Empty")).unwrap();
         let library = Library::open(dir.path()).unwrap();
-        let others: Vec<&str> = library.others().iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(others, ["Loose.md", "Projects/top.md", "Topics/x.md"]);
-        assert_eq!(library.projects().len(), 1);
+        let notes: Vec<&str> = library.notes().iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(notes, ["A/B/y.md", "Inboxes/x.md", "Loose.md"]);
+        let folders: Vec<&str> = library.folders().iter().map(FolderPath::as_str).collect();
+        assert_eq!(folders, ["A", "A/B", "Empty", "Inboxes"]);
         assert_eq!(library.inbox().len(), 1);
     }
 
@@ -538,7 +515,7 @@ mod tests {
 
         fs::write(dir.path().join("New.md"), "text").unwrap();
         assert!(library.refresh().unwrap());
-        assert!(library.others().iter().any(|e| e.path.as_str() == "New.md"));
+        assert!(library.notes().iter().any(|e| e.path.as_str() == "New.md"));
         assert!(!library.refresh().unwrap());
     }
 
