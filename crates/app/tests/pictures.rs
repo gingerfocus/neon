@@ -4,7 +4,10 @@
 //!
 //! It has its own `main` because macOS only draws from the main thread.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui_kit::{
     App, AppContext as _, Entity, HeadlessAppContext, Window,
@@ -12,7 +15,11 @@ use gpui_kit::{
     px, size,
     test::TestWindowExt as _,
 };
-use neon::{library::Library, settings::Settings, welcome::Welcome, workspace::Workspace};
+use neon::{
+    library::Library, publish::PublishBar, settings::Settings, web::Page, welcome::Welcome,
+    workspace::Workspace,
+};
+use neon_kamio::Client;
 use neon_vault::{Format, NewAsset, NotePath, Vault};
 
 const REPORT: &str = "The transfer from [[Two bodies]] holds to about 0.1 % once the
@@ -97,8 +104,43 @@ fn main() {
         );
     }
     welcome(&mut cx, &folder.join("welcome.png"));
+    for (name, signing_in) in [("publish", false), ("sign-in", true)] {
+        let store = dir.path().join("no-account.json");
+        publish_bar(
+            &mut cx,
+            store,
+            signing_in,
+            &folder.join(format!("{name}.png")),
+        );
+    }
     let empty = dir.path().join("Empty");
     picture(&mut cx, &empty, &folder.join("empty.png"), None, None, None);
+}
+
+/// The bar above a web page. Without an account, it never asks the server.
+fn publish_bar(cx: &mut HeadlessAppContext, store: PathBuf, signing_in: bool, to: &Path) {
+    let handle = cx
+        .open_window(size(px(900.), px(60.)), |window, cx| {
+            let client = Client::new("http://127.0.0.1:9", store);
+            let view = cx.new(|_| PublishBar::new(Page::new("<html>"), Some(client)));
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        })
+        .unwrap();
+    if signing_in {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("publish", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.capture_screenshot(handle.into())
+        .unwrap()
+        .save(to)
+        .unwrap();
+    println!("wrote {}", to.display());
 }
 
 /// The question at a first start.

@@ -21,6 +21,7 @@ use gpui_kit::{
     prelude::*,
     px, size,
 };
+use neon_kamio::Client;
 use neon_vault::{Error, FolderPath, NotePath};
 use notify::RecommendedWatcher;
 
@@ -309,10 +310,16 @@ impl Workspace {
         };
         let vault = self.library.read(cx).vault().clone();
         let main = (window.window_handle(), cx.weak_entity());
+        // Tests must not find the user's account.
+        let kamio = if cfg!(test) {
+            None
+        } else {
+            Client::from_environment()
+        };
         let path = path.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
-            cx.new(|cx| Viewer::new(vault, path, main, window, cx))
+            cx.new(|cx| Viewer::new(vault, path, main, kamio, window, cx))
         });
         cx.spawn_in(window, async move |this, cx| {
             let opened = opening.await;

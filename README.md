@@ -81,7 +81,14 @@ A page may come from an agent, so it is kept apart: its own scripts and styles r
 but it cannot use the network, read your files or store anything. Links to the web ask
 before they open in your browser. Write a link to a page as `[[Report.html]]`.
 
-This needs a Mac for now.
+Publish, above the page, puts it on [Kamio](https://kamio.ink) and shows its address.
+That makes it public: anyone with the link can read it. Take Down removes it again. The
+first time, Neon asks for a login token from your Kamio account; it keeps only the
+session that gives, in the file the `kamio` command uses, so signing in with either is
+enough. The comment that names the agent and its sources is not sent. Agents cannot
+publish to the web through Neon.
+
+Web pages need a Mac for now.
 
 ## Folders
 
@@ -119,6 +126,7 @@ server uses the vault you chose in Neon, and follows when you open another.
 | Crate | What it is |
 |---|---|
 | `crates/vault` | Notes on disk, wikilinks, backlinks, search, moves and the inbox |
+| `crates/kamio` | Signing in to Kamio and publishing a page there |
 | `crates/mcp` | `neon-mcp`, the MCP server |
 | `crates/app` | `neon`, the window |
 

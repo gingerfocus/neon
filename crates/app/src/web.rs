@@ -23,20 +23,22 @@ const NO_WEBRTC: &str = "for (const name of ['RTCPeerConnection', 'webkitRTCPeer
 
 /// The text being shown. WebKit asks for it at each load.
 #[derive(Clone)]
-pub struct Page(Arc<Mutex<String>>);
+pub struct Page(Arc<Mutex<Arc<str>>>);
 
 impl Page {
     pub fn new(html: &str) -> Self {
-        Self(Arc::new(Mutex::new(html.to_owned())))
+        Self(Arc::new(Mutex::new(html.into())))
     }
 
     pub fn replace(&self, html: &str) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = html.to_owned();
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = html.into();
     }
 
-    fn bytes(&self) -> Vec<u8> {
-        let html = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        html.clone().into_bytes()
+    pub fn text(&self) -> Arc<str> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -71,7 +73,7 @@ pub fn view(
         .with_hotkeys_zoom(true)
         .with_initialization_script(NO_WEBRTC)
         .with_custom_protocol("neon-page".into(), move |_, _| {
-            let mut response = Response::new(page.bytes().into());
+            let mut response = Response::new(page.text().as_bytes().to_vec().into());
             let headers = response.headers_mut();
             for (name, value) in [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
