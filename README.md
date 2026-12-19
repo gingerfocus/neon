@@ -18,6 +18,28 @@ project.
 Neon was a code editor written in Zig until v0.1.2. Version 0.2.0 is a rewrite in
 Rust; the old editor is kept at the `v0.1.2` tag.
 
+![The inbox, projects and an open report](./etc/branding/screenshot.png)
+
+## Install
+
+You need a recent stable Rust. Neon is developed on macOS; Linux should build but
+is not tested yet.
+
+```sh
+git clone https://github.com/gingerfocus/neon.git && cd neon
+cargo install --path crates/app      # neon, the window
+cargo install --path crates/mcp      # neon-mcp, for agents
+neon --vault ~/Neon
+```
+
+| Key | What it does |
+|---|---|
+| ⌘N | New note; `Folder/Name` puts it in a folder |
+| ⌘-click or ⌘↩ | Follow a `[[link]]` or web address; a link to no note makes the note |
+| `[[` | Complete a note's name |
+| ⌃⌘← and ⌃⌘→ | Back and forward |
+| ⌘S | Save now; notes also save a second after you stop typing |
+
 ## Folders
 
 | Folder | What it holds |
@@ -32,7 +54,6 @@ which notes it was based on.
 ## Connect an agent
 
 ```sh
-cargo install --path crates/mcp
 claude mcp add neon -- neon-mcp --vault ~/Neon
 ```
 
@@ -54,10 +75,12 @@ Any MCP client that starts a local server over stdio works the same way. Without
 |---|---|
 | `crates/vault` | Notes on disk, wikilinks, backlinks, search, the inbox and projects |
 | `crates/mcp` | `neon-mcp`, the MCP server |
+| `crates/app` | `neon`, the window |
 
 ## Development
 
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
+NEON_PICTURES=/tmp/neon cargo test -p neon --test pictures   # draw the window to PNGs
 ```
