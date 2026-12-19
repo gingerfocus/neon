@@ -13,7 +13,7 @@ use gpui_kit::{
     test::TestWindowExt as _,
 };
 use neon::{library::Library, settings::Settings, welcome::Welcome, workspace::Workspace};
-use neon_vault::{NewAsset, NotePath, Vault};
+use neon_vault::{Format, NewAsset, NotePath, Vault};
 
 const REPORT: &str = "The transfer from [[Two bodies]] holds to about 0.1 % once the
 burn is split, which agrees with [[Launch window]]. The drag term is
@@ -203,6 +203,7 @@ fn fill(root: &Path) -> NotePath {
         let sources = sources.iter().map(|&source| source.to_owned()).collect();
         let (title, agent, body) = (title.to_owned(), agent.to_owned(), body.to_owned());
         let asset = NewAsset {
+            format: Format::Markdown,
             title,
             body,
             agent,

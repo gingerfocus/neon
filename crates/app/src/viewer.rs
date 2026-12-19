@@ -1,0 +1,246 @@
+//! A window that shows one web page from the vault.
+
+use std::time::Duration;
+
+use futures_util::StreamExt as _;
+use gpui_kit::{
+    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, PromptLevel, Render,
+    SharedString, Task, WeakEntity, Window, component::ActiveTheme as _, div, prelude::*,
+};
+use neon_vault::{NotePath, Revision, Vault, page};
+
+use crate::{
+    web::{self, Page},
+    workspace::{Minimize, Quit, Workspace},
+};
+
+gpui_kit::actions!(neon, [CloseWindow]);
+
+/// The longest address shown when asking whether to open it.
+const LONGEST_ADDRESS: usize = 300;
+
+/// How long AppKit gets to take a page out of its window.
+const LETTING_GO: Duration = Duration::from_millis(50);
+
+pub struct Viewer {
+    vault: Vault,
+    path: NotePath,
+    /// What is shown now, or `None` if it could not be read.
+    shown: Option<Revision>,
+    page: Page,
+    #[cfg(target_os = "macos")]
+    view: Option<Entity<gpui_webview::WebView>>,
+    problem: Option<SharedString>,
+    /// The window to ask about quitting, since it may hold unsaved text.
+    main: (AnyWindowHandle, WeakEntity<Workspace>),
+    focus: FocusHandle,
+    _links: Task<()>,
+}
+
+impl Viewer {
+    pub fn new(
+        vault: Vault,
+        path: NotePath,
+        main: (AnyWindowHandle, WeakEntity<Workspace>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (links, mut asked) = futures_channel::mpsc::unbounded::<String>();
+        let asking = cx.spawn_in(window, async move |_, cx| {
+            while let Some(address) = asked.next().await {
+                let Ok(answer) = cx.update(|window, cx| ask_to_open(&address, window, cx)) else {
+                    return;
+                };
+                if answer.await == Ok(1) {
+                    cx.update(|_, cx| cx.open_url(&address)).ok();
+                }
+                // A page that keeps asking gets one question at a time.
+                while asked.try_recv().is_ok() {}
+            }
+        });
+        let mut viewer = Self {
+            vault,
+            path,
+            shown: None,
+            page: Page::new(""),
+            #[cfg(target_os = "macos")]
+            view: None,
+            problem: None,
+            main,
+            focus: cx.focus_handle(),
+            _links: asking,
+        };
+        let closing = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing
+                .update(cx, |viewer, cx| viewer.close(window, cx))
+                .is_err()
+        });
+        viewer.read();
+        viewer.show(links, window, cx);
+        viewer.focus.focus(window, cx);
+        viewer
+    }
+
+    /// Closes the window, once nothing in it holds the web view: that must not
+    /// outlive the window it is in.
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.view.take() {
+            view.read(cx).raw().focus_parent().ok();
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |_, cx| {
+            // The last frame holds the web view too, until another one replaces it.
+            cx.update(|window, cx| window.draw(cx).clear(cx)).ok();
+            cx.background_executor().timer(LETTING_GO).await;
+            cx.update(|window, _| window.remove_window()).ok();
+        })
+        .detach();
+    }
+
+    pub fn path(&self) -> &NotePath {
+        &self.path
+    }
+
+    /// Follows the file to a new place.
+    pub fn moved(&mut self, path: NotePath, window: &mut Window) {
+        window.set_window_title(path.name());
+        self.path = path;
+    }
+
+    /// Shows the file again if it changed. One that is gone stays on screen.
+    pub fn check_disk(&mut self, cx: &mut Context<Self>) {
+        if self.read() {
+            #[cfg(target_os = "macos")]
+            if let Some(view) = &self.view
+                && let Err(error) = view.read(cx).raw().reload()
+            {
+                self.problem = Some(format!("Could not show the new version: {error}").into());
+            }
+            cx.notify();
+        }
+    }
+
+    /// Reads the file. Returns whether there is something new to show.
+    fn read(&mut self) -> bool {
+        match self.vault.read(&self.path) {
+            Ok(file) if self.shown.as_ref() == Some(&file.revision) => false,
+            Ok(file) => {
+                self.page.replace(page(&file.text));
+                self.shown = Some(file.revision);
+                self.problem = None;
+                true
+            }
+            Err(_) if self.shown.is_some() => false,
+            Err(error) => {
+                self.problem = Some(format!("Could not read it: {error}").into());
+                true
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn show(
+        &mut self,
+        links: futures_channel::mpsc::UnboundedSender<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A test window has no system window to put the web view in.
+        if cfg!(test) {
+            return;
+        }
+        match web::view(self.page.clone(), links, window, cx) {
+            Ok(view) => {
+                // The page takes the keys, so that it scrolls without a click first.
+                view.raw().focus().ok();
+                self.focus = view.focus_handle(cx);
+                self.view = Some(cx.new(|_| view));
+            }
+            Err(error) => self.problem = Some(format!("Could not show it: {error}").into()),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn show(
+        &mut self,
+        _: futures_channel::mpsc::UnboundedSender<String>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.problem = Some("Neon shows web pages only on a Mac for now.".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn view_is_missing(&self) -> bool {
+        self.view.is_none()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn view_is_missing(&self) -> bool {
+        true
+    }
+
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        let (main, workspace) = self.main.clone();
+        window.defer(cx, move |_, cx| {
+            let asked = main.update(cx, |_, window, cx| {
+                window.activate_window();
+                workspace.update(cx, |workspace, cx| workspace.quit(window, cx))
+            });
+            if !matches!(asked, Ok(Ok(()))) {
+                cx.quit();
+            }
+        });
+    }
+}
+
+fn ask_to_open(
+    address: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> futures_channel::oneshot::Receiver<usize> {
+    let mut shown: String = address.chars().take(LONGEST_ADDRESS).collect();
+    if shown.len() < address.len() {
+        shown.push('…');
+    }
+    window.prompt(
+        PromptLevel::Info,
+        "Open this link in your browser?",
+        Some(&shown),
+        &["Cancel", "Open"],
+        cx,
+    )
+}
+
+impl Render for Viewer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let shown = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .key_context("Viewer")
+            .when(self.view_is_missing(), |shown| {
+                shown.track_focus(&self.focus)
+            })
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.close(window, cx)))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(cx.listener(Self::quit))
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .children(
+                self.problem
+                    .clone()
+                    .map(|problem| div().p_4().text_sm().child(problem)),
+            );
+        #[cfg(target_os = "macos")]
+        let shown = shown.children(
+            self.view
+                .clone()
+                .map(|view| div().flex_1().min_h_0().child(view)),
+        );
+        shown
+    }
+}

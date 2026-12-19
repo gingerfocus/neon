@@ -23,6 +23,8 @@ pub enum Error {
     NotAsset(NotePath),
     /// Asset text must not bring its own front matter; Neon writes it.
     HasFrontMatter,
+    /// A page's body is not a whole HTML document.
+    NotHtml,
     Io(PathBuf, io::Error),
 }
 
@@ -40,6 +42,10 @@ impl fmt::Display for Error {
             Self::InvalidName(name) => write!(f, "not a usable name: {name:?}"),
             Self::NotAsset(path) => write!(f, "{path} was not published by an agent"),
             Self::HasFrontMatter => write!(f, "leave out the front matter; send only the body"),
+            Self::NotHtml => write!(
+                f,
+                "send a whole HTML document, starting with <!DOCTYPE html> or <html>"
+            ),
             Self::Io(path, error) => write!(f, "{}: {error}", path.display()),
         }
     }

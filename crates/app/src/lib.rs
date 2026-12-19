@@ -5,8 +5,10 @@ pub mod library;
 pub mod pane;
 pub mod settings;
 pub mod sidebar;
+mod viewer;
 mod vim;
 mod watch;
+mod web;
 pub mod welcome;
 pub mod workspace;
 

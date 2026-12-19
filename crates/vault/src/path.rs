@@ -2,10 +2,11 @@ use std::{fmt, str::FromStr};
 
 use crate::{Error, Result};
 
-/// A note's path from the vault root, such as `Projects/Orbits/Notes.md`.
+/// A document's path from the vault root, such as `Projects/Orbits/Notes.md`.
 ///
-/// Always `/`-separated and ending in `.md`, with no empty, `.`, `..` or hidden
-/// component, so joining one to the root cannot leave the vault.
+/// It is a Markdown note if it ends in `.md`, or a web page if it ends in
+/// `.html`. Always `/`-separated, with no empty, `.`, `..` or hidden component,
+/// so joining one to the root cannot leave the vault.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NotePath(String);
 
@@ -13,7 +14,7 @@ impl NotePath {
     pub fn new(path: impl Into<String>) -> Result<Self> {
         let path = path.into();
         let visible = path.split('/').all(is_visible_name);
-        if visible && path.ends_with(".md") {
+        if visible && (path.ends_with(".md") || path.ends_with(".html")) {
             Ok(Self(path))
         } else {
             Err(Error::InvalidPath(path))
@@ -24,7 +25,14 @@ impl NotePath {
         &self.0
     }
 
-    /// The name links use: the file name without `.md`.
+    /// Whether this is a web page rather than a Markdown note.
+    pub fn is_html(&self) -> bool {
+        self.0.ends_with(".html")
+    }
+
+    /// The name links use: the file name, without `.md` for a note. A web page
+    /// keeps its ending, as in `[[Report.html]]`, so it never shares a name with
+    /// a note.
     pub fn name(&self) -> &str {
         let file = self.0.rsplit('/').next().unwrap_or(&self.0);
         file.strip_suffix(".md").unwrap_or(file)
@@ -84,8 +92,12 @@ impl FolderPath {
         Self::new(self.join(name))
     }
 
-    /// The note called `name` in this folder. `name` has no `.md`.
+    /// The document called `name` in this folder, where `name` is as
+    /// [`NotePath::name`] gives it: one without `.html` is a note.
     pub fn note(&self, name: &str) -> Result<NotePath> {
+        if name.ends_with(".html") {
+            return NotePath::new(self.join(name));
+        }
         NotePath::new(format!("{}.md", self.join(name)))
     }
 
@@ -142,6 +154,19 @@ mod tests {
         );
         let path = NotePath::new("Top.md").unwrap();
         assert_eq!((path.name(), path.folder()), ("Top", ""));
+    }
+
+    #[test]
+    fn a_web_page_keeps_its_ending_in_its_name() {
+        let page = NotePath::new("Work/Report.html").unwrap();
+        assert!(page.is_html());
+        assert_eq!(page.name(), "Report.html");
+        let folder = FolderPath::new("Other").unwrap();
+        assert_eq!(
+            folder.note(page.name()).unwrap().as_str(),
+            "Other/Report.html"
+        );
+        assert!(!folder.note("Report").unwrap().is_html());
     }
 
     #[test]

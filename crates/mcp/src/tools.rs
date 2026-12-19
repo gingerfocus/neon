@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use neon_vault::{
-    Entry, Error as VaultError, INBOX, Index, Names, NewAsset, NotePath, Outgoing, Provenance,
-    Resolution, Revision, Vault,
+    Entry, Error as VaultError, Format, INBOX, Index, Names, NewAsset, NotePath, Outgoing,
+    Provenance, Resolution, Revision, Vault,
 };
 use serde_json::{Map, Value, json};
 
@@ -35,8 +35,9 @@ pub fn definitions() -> Value {
             "search",
             "Search notes",
             "Finds notes whose name or text contains every word of the query, ignoring case. \
-             Use it before writing to find notes to read and link to. Each result is a path, \
-             with the line number and matching text when the text matched.",
+             Use it before writing to find notes to read and link to. Pages are searched by the \
+             text a reader sees. Each result is a path, with the line number and matching text \
+             when the text matched.",
             json!({
                 "query": {"type": "string", "description": "Words to look for; a note must contain all of them."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Most results to return."},
@@ -47,9 +48,10 @@ pub fn definitions() -> Value {
         tool(
             "read",
             "Read a note",
-            "Returns a note's path, revision and full text. Read a note before you write about its \
-             subject, and again before you update one, since its revision changes whenever it does. \
-             Links are written [[Note name]] or [[Note name|shown text]].",
+            "Returns a note's path, revision and full text; a page comes back as its whole HTML \
+             file. Read a note before you write about its subject, and again before you update one, \
+             since its revision changes whenever it does. Links are written [[Note name]] or \
+             [[Note name|shown text]].",
             json!({
                 "note": {"type": "string", "description": "The note's name or path, such as [[Orbits]] or Work/Orbits/Notes.md."},
             }),
@@ -85,14 +87,20 @@ pub fn definitions() -> Value {
             "publish",
             "Publish a document",
             "Publishes a finished document as a new note in the owner's inbox, where the owner decides \
-             where it goes. Publish finished work rather than drafts. Write body as Markdown without \
-             front matter, and do not repeat the title as a heading. Link to existing notes as \
-             [[Note name]] or [[Note name|shown text]], and name the notes it was based on in sources.",
+             where it goes. Publish finished work rather than drafts. Markdown is the normal choice. \
+             HTML is for pages that need graphics, charts or interaction; a page must be one \
+             self-contained document, because it opens without network access: inline styles and \
+             scripts, images as data: URLs, no external files. Write body as Markdown without front \
+             matter, and do not repeat the title as a heading; for a page, write the whole HTML \
+             document, starting with <!DOCTYPE html>. Link to existing notes as [[Note name]] or \
+             [[Note name|shown text]], and name the notes it was based on in sources; in a page, \
+             only sources are links. Pages are linked as [[Report.html]].",
             json!({
                 "title": {"type": "string", "description": "The note's title; it becomes the file name and the link name."},
-                "body": {"type": "string", "description": "The document in Markdown, without front matter or a title heading."},
+                "body": {"type": "string", "description": "The document without front matter or a title heading: Markdown, or a whole HTML document when format is html."},
                 "agent": {"type": "string", "description": "Your name, shown to the owner, such as Claude."},
                 "sources": {"type": "array", "items": {"type": "string"}, "description": "Names of the notes this was based on, such as [[Orbits]]."},
+                "format": {"type": "string", "enum": ["markdown", "html"], "default": "markdown", "description": "markdown (the normal choice) or html, for a self-contained page."},
             }),
             &["title", "body", "agent"],
             annotations(false, false, false),
@@ -103,7 +111,8 @@ pub fn definitions() -> Value {
             "Replaces the body of a document you published, so the owner keeps one current version. \
              Pass the revision you last got from read, publish or update; if the note changed since, \
              the call fails and you must read it again. Write body as Markdown without front matter, \
-             and do not repeat the title as a heading; links are [[Note name]] or [[Note name|shown text]].",
+             and do not repeat the title as a heading; links are [[Note name]] or [[Note name|shown text]]. \
+             For a page, send its whole new HTML document instead, starting with <!DOCTYPE html>.",
             json!({
                 "note": {"type": "string", "description": "The document's name or path, as publish returned it."},
                 "revision": {"type": "string", "description": "The revision you last got for this note."},
@@ -262,7 +271,7 @@ fn read(vault: &Vault, arguments: &Arguments) -> Outcome {
         format!("path: {}", note.path),
         format!("revision: {}", note.revision),
     ];
-    if let Some(provenance) = Provenance::of(&note.text) {
+    if let Some(provenance) = Provenance::of_note(&note) {
         head.push(format!("agent: {}", provenance.agent));
     }
     Ok(vec![head.join("\n"), note.text])
@@ -377,8 +386,9 @@ fn folder_line(path: &str, counts: &HashMap<&str, usize>) -> String {
 }
 
 fn publish(vault: &Vault, arguments: &Arguments) -> Outcome {
-    let args = Args::new(arguments, &["title", "body", "agent", "sources"])?;
+    let args = Args::new(arguments, &["title", "body", "agent", "sources", "format"])?;
     let asset = NewAsset {
+        format: format_of(&args)?,
         title: args.text("title")?.to_owned(),
         body: args.text("body")?.to_owned(),
         agent: args.text("agent")?.to_owned(),
@@ -396,6 +406,17 @@ fn publish(vault: &Vault, arguments: &Arguments) -> Outcome {
         lines.extend(capped(unresolved));
     }
     Ok(vec![lines.join("\n")])
+}
+
+/// The format a publish asked for. Markdown unless the agent said `html`.
+fn format_of(args: &Args<'_>) -> Result<Format, Failed> {
+    match args.optional_text("format")? {
+        None | Some("markdown") => Ok(Format::Markdown),
+        Some("html") => Ok(Format::Html),
+        Some(other) => Err(Failed(format!(
+            "`format` is {other:?}; use \"markdown\" or \"html\", or leave it out for markdown"
+        ))),
+    }
 }
 
 fn update(vault: &Vault, arguments: &Arguments) -> Outcome {
@@ -701,6 +722,7 @@ mod tests {
     fn read_names_the_agent_of_a_published_asset() {
         let (_dir, vault) = vault();
         let asset = NewAsset {
+            format: Format::Markdown,
             title: "Report".into(),
             body: "Done.".into(),
             agent: "Claude".into(),
@@ -897,6 +919,7 @@ mod tests {
         let (_dir, vault) = vault();
         let (path, stale) = vault
             .publish(&NewAsset {
+                format: Format::Markdown,
                 title: "Draft".into(),
                 body: "first".into(),
                 agent: "Claude".into(),
@@ -911,5 +934,66 @@ mod tests {
         );
         assert!(is_error(&result));
         assert!(text(&result).contains("Read it again"), "{}", text(&result));
+    }
+
+    #[test]
+    fn publish_html_writes_a_page_linked_by_its_name() {
+        let (_dir, vault) = vault();
+        let result = run(
+            &vault,
+            "publish",
+            json!({
+                "title": "Report",
+                "body": "<!DOCTYPE html>\n<html><body>Chart</body></html>",
+                "agent": "Claude",
+                "format": "html"
+            }),
+        );
+        assert!(!is_error(&result), "{}", text(&result));
+        assert!(
+            text(&result).starts_with("path: Inbox/Report.html\nlink: [[Report.html]]\n"),
+            "{}",
+            text(&result)
+        );
+    }
+
+    #[test]
+    fn publish_refuses_an_unknown_format_and_a_fragment_page() {
+        let (_dir, vault) = vault();
+        let result = run(
+            &vault,
+            "publish",
+            json!({"title": "X", "body": "x", "agent": "C", "format": "pdf"}),
+        );
+        assert!(is_error(&result));
+        assert!(
+            text(&result).contains("\"markdown\" or \"html\""),
+            "{}",
+            text(&result)
+        );
+        let result = run(
+            &vault,
+            "publish",
+            json!({"title": "X", "body": "<p>x</p>", "agent": "C", "format": "html"}),
+        );
+        assert!(is_error(&result));
+        assert!(
+            text(&result).contains("<!DOCTYPE html>"),
+            "{}",
+            text(&result)
+        );
+    }
+
+    #[test]
+    fn read_names_the_agent_of_a_published_page() {
+        let (_dir, vault) = vault();
+        run(
+            &vault,
+            "publish",
+            json!({"title": "Report", "body": "<!DOCTYPE html>\n<p>Hi</p>", "agent": "Claude", "format": "html"}),
+        );
+        let result = run(&vault, "read", json!({"note": "[[Report.html]]"}));
+        assert!(text(&result).contains("agent: Claude"), "{}", text(&result));
+        assert!(text(&result).contains("<p>Hi</p>"), "{}", text(&result));
     }
 }
