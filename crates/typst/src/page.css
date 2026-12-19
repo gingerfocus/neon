@@ -1,0 +1,18 @@
+:root { color-scheme: light dark; }
+body {
+  max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.5rem 5rem;
+  font: 1.0625rem/1.6 ui-serif, "New York", Georgia, serif;
+  overflow-wrap: break-word;
+}
+h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 2em 0 0.6em; }
+body > :first-child { margin-top: 0; }
+a { color: light-dark(#1d4ed8, #93b4ff); }
+img, svg { max-width: 100%; height: auto; }
+figure { margin: 2rem 0; text-align: center; }
+figcaption { margin-top: 0.75rem; font-size: 0.9em; opacity: 0.75; }
+table { border-collapse: collapse; margin: 1.5rem auto; }
+th, td { padding: 0.35rem 0.75rem; border-bottom: 1px solid light-dark(#d4d4d8, #3f3f46); }
+pre, code { font: 0.875em/1.5 ui-monospace, Menlo, monospace; }
+pre { padding: 0.9rem 1rem; border-radius: 8px; background: light-dark(#f4f4f5, #27272a); overflow-x: auto; }
+blockquote { margin: 1.5rem 0; padding-left: 1rem; border-left: 3px solid light-dark(#d4d4d8, #3f3f46); }
+math[display="block"] { margin: 1.25rem 0; overflow-x: auto; overflow-y: hidden; }

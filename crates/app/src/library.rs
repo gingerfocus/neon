@@ -3,7 +3,8 @@
 use std::{collections::HashMap, fs, io, ops::Range, path::Path};
 
 use neon_vault::{
-    Entry, Error, FolderPath, INBOX, InboxItem, Names, NotePath, Resolution, Result, Vault, links,
+    Entry, Error, FolderPath, INBOX, InboxItem, Kind, Names, NotePath, Resolution, Result, Vault,
+    links,
 };
 
 /// The open vault and what was last read from it.
@@ -94,10 +95,12 @@ impl Library {
         text: &str,
         offset: usize,
     ) -> Option<(Range<usize>, Target)> {
-        follow_in(&self.contents.names, from, text, offset)
+        // In any other document, `[[x]]` may be code.
+        (from.kind() == Kind::Markdown)
+            .then(|| follow_in(&self.contents.names, from, text, offset))?
     }
 
-    /// Every link in `text`, in order.
+    /// Every link in a Markdown `text`, in order.
     pub fn spans(&self, text: &str) -> Vec<Span> {
         spans_in(&self.contents.names, text)
     }

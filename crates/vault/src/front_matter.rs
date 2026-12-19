@@ -25,19 +25,27 @@ pub(crate) fn split(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
-/// Splits a page's provenance comment from its document. The block runs from a
-/// `<!--` line through the first later `-->` line, so `block` followed by `body`
-/// is the whole page. `None` when the page does not start with such a comment
-/// or nothing closes it.
-pub(crate) fn split_comment(text: &str) -> (Option<&str>, &str) {
+/// The lines that open and close a comment in HTML.
+pub(crate) const HTML: (&str, &str) = ("<!--", "-->");
+/// The lines that open and close a comment in Typst.
+pub(crate) const TYPST: (&str, &str) = ("/*", "*/");
+
+/// Splits the provenance comment from a page or a Typst document. The block runs
+/// from a line that opens a comment through the first later line that closes it, so
+/// `block` followed by `body` is the whole text. `None` when the text does not start
+/// with such a comment or nothing closes it.
+pub(crate) fn split_comment<'a>(
+    text: &'a str,
+    (open, close): (&str, &str),
+) -> (Option<&'a str>, &'a str) {
     let mut lines = text.split_inclusive('\n');
-    let Some(first) = lines.next().filter(|line| is_marker(line, "<!--")) else {
+    let Some(first) = lines.next().filter(|line| is_marker(line, open)) else {
         return (None, text);
     };
     let mut end = first.len();
     for line in lines {
         end += line.len();
-        if is_marker(line, "-->") {
+        if is_marker(line, close) {
             return (Some(&text[..end]), &text[end..]);
         }
     }
@@ -89,10 +97,10 @@ pub(crate) fn quote(value: &str) -> String {
     format!("\"{}\"", escape(value))
 }
 
-/// Escaped text with `>` escaped too, so that it can never close a page's
-/// comment. Not for a note: its links are read without unescaping them.
+/// Escaped text with `>` and `*` escaped too, so that it can never close a comment
+/// in HTML, nor close or open one in Typst. Not for a note: its links are read without unescaping them.
 pub(crate) fn for_comment(escaped: &str) -> String {
-    escaped.replace('>', "\\u003e")
+    escaped.replace('>', "\\u003e").replace('*', "\\u002a")
 }
 
 /// `value` escaped for the inside of a double-quoted scalar.
@@ -411,22 +419,23 @@ mod tests {
     fn only_a_comment_escapes_a_greater_than_sign() {
         assert_eq!(quote("x --> y"), "\"x --> y\"");
         assert_eq!(for_comment(&quote("x --> y")), "\"x --\\u003e y\"");
-        assert_eq!(unescape(&for_comment(&escape("a>b"))), "a>b");
+        assert_eq!(for_comment("/* */"), "/\\u002a \\u002a/");
+        assert_eq!(unescape(&for_comment(&escape("a>*b"))), "a>*b");
     }
 
     #[test]
     fn split_comment_takes_the_block_through_its_closing_line() {
         let text = "<!--\nneon: asset\n-->\n<!DOCTYPE html>\n";
-        let (block, body) = split_comment(text);
+        let (block, body) = split_comment(text, HTML);
         assert_eq!(block, Some("<!--\nneon: asset\n-->\n"));
         assert_eq!(body, "<!DOCTYPE html>\n");
     }
 
     #[test]
     fn split_comment_needs_exact_marker_lines() {
-        assert_eq!(split_comment("<!-- one line -->\nx").0, None);
-        assert_eq!(split_comment(" <!--\na\n-->\n").0, None);
-        assert_eq!(split_comment("<!--\nunclosed\n").0, None);
-        assert!(split_comment("<!--  \na\n--> \n").0.is_some());
+        assert_eq!(split_comment("<!-- one line -->\nx", HTML).0, None);
+        assert_eq!(split_comment(" <!--\na\n-->\n", HTML).0, None);
+        assert_eq!(split_comment("<!--\nunclosed\n", HTML).0, None);
+        assert!(split_comment("<!--  \na\n--> \n", HTML).0.is_some());
     }
 }

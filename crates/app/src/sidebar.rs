@@ -1516,7 +1516,7 @@ pub(crate) fn inbox_meta(item: &InboxItem, now: SystemTime) -> String {
 /// The icon of a document that opens in a window of its own.
 fn kind_icon(path: &NotePath) -> Option<IconName> {
     match path.kind() {
-        Kind::Markdown => None,
+        Kind::Markdown | Kind::Typst => None,
         Kind::Html => Some(IconName::Globe),
         Kind::Pdf => Some(IconName::FileText),
     }

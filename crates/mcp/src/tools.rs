@@ -88,19 +88,22 @@ pub fn definitions() -> Value {
             "Publish a document",
             "Publishes a finished document as a new note in the owner's inbox, where the owner decides \
              where it goes. Publish finished work rather than drafts. Markdown is the normal choice. \
-             HTML is for pages that need graphics, charts or interaction; a page must be one \
+             Typst is for \
+             papers with equations, figures or citations; it is shown through Typst's HTML output, so \
+             write headings, text, math, tables, figures and images, not page layout. It can use files \
+             in the vault by path, but no @preview packages. HTML is for pages that need graphics, charts or interaction; a page must be one \
              self-contained document, because it opens without network access: inline styles and \
              scripts, images as data: URLs, no external files. Write body as Markdown without front \
-             matter, and do not repeat the title as a heading; for a page, write the whole HTML \
+             matter, and do not repeat the title as a heading; a Typst document has its own title. For a page, write the whole HTML \
              document, starting with <!DOCTYPE html>. Link to existing notes as [[Note name]] or \
-             [[Note name|shown text]], and name the notes it was based on in sources; in a page, \
-             only sources are links. Pages are linked as [[Report.html]].",
+             [[Note name|shown text]], and name the notes it was based on in sources; in a page \
+             or in Typst, only sources are links. Those are linked as [[Report.html]] and [[Report.typ]].",
             json!({
                 "title": {"type": "string", "description": "The note's title; it becomes the file name and the link name."},
-                "body": {"type": "string", "description": "The document without front matter or a title heading: Markdown, or a whole HTML document when format is html."},
+                "body": {"type": "string", "description": "The document without front matter or a title heading: Markdown; Typst source when format is typst; or a whole HTML document when format is html."},
                 "agent": {"type": "string", "description": "Your name, shown to the owner, such as Claude."},
                 "sources": {"type": "array", "items": {"type": "string"}, "description": "Names of the notes this was based on, such as [[Orbits]]."},
-                "format": {"type": "string", "enum": ["markdown", "html"], "default": "markdown", "description": "markdown (the normal choice) or html, for a self-contained page."},
+                "format": {"type": "string", "enum": ["markdown", "typst", "html"], "default": "markdown", "description": "markdown (the normal choice), typst for a paper, or html for a self-contained page."},
             }),
             &["title", "body", "agent"],
             annotations(false, false, false),
@@ -112,11 +115,11 @@ pub fn definitions() -> Value {
              Pass the revision you last got from read, publish or update; if the note changed since, \
              the call fails and you must read it again. Write body as Markdown without front matter, \
              and do not repeat the title as a heading; links are [[Note name]] or [[Note name|shown text]]. \
-             For a page, send its whole new HTML document instead, starting with <!DOCTYPE html>.",
+             For a Typst document, send its whole new source. For a page, send its whole new HTML document instead, starting with <!DOCTYPE html>.",
             json!({
                 "note": {"type": "string", "description": "The document's name or path, as publish returned it."},
                 "revision": {"type": "string", "description": "The revision you last got for this note."},
-                "body": {"type": "string", "description": "The whole new body in Markdown, without front matter or a title heading."},
+                "body": {"type": "string", "description": "The whole new body, in the format it was published in, without front matter or a title heading."},
             }),
             &["note", "revision", "body"],
             annotations(false, true, false),
@@ -419,8 +422,9 @@ fn format_of(args: &Args<'_>) -> Result<Format, Failed> {
     match args.optional_text("format")? {
         None | Some("markdown") => Ok(Format::Markdown),
         Some("html") => Ok(Format::Html),
+        Some("typst") => Ok(Format::Typst),
         Some(other) => Err(Failed(format!(
-            "`format` is {other:?}; use \"markdown\" or \"html\", or leave it out for markdown"
+            "`format` is {other:?}; use \"markdown\", \"typst\" or \"html\", or leave it out for markdown"
         ))),
     }
 }
@@ -988,7 +992,7 @@ mod tests {
         );
         assert!(is_error(&result));
         assert!(
-            text(&result).contains("\"markdown\" or \"html\""),
+            text(&result).contains("\"markdown\", \"typst\" or \"html\""),
             "{}",
             text(&result)
         );
