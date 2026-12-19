@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vault"]
+members = ["crates/vault", "crates/mcp"]
 
 [workspace.package]
 version = "0.2.0"
@@ -11,6 +11,8 @@ repository = "https://github.com/gingerfocus/neon"
 
 [workspace.dependencies]
 jiff = { version = "0.2", default-features = false, features = ["std"] }
+neon-vault = { path = "crates/vault" }
+serde_json = "1"
 tempfile = "3"
 
 [workspace.lints.rust]
