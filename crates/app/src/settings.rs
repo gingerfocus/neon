@@ -4,6 +4,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Map, Value};
@@ -46,6 +47,29 @@ impl Settings {
         self.set("vim", Value::Bool(on))
     }
 
+    /// Whether Neon looks for a newer version by itself. On until turned off.
+    pub fn updates(&self) -> bool {
+        self.values
+            .get("updates")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    pub fn set_updates(&mut self, on: bool) -> io::Result<()> {
+        self.set("updates", Value::Bool(on))
+    }
+
+    /// Whether a day has passed since Neon last found that it is the newest. A
+    /// newer version that was found is looked up at each start, so it is offered again.
+    pub fn check_is_due(&self, now: SystemTime) -> bool {
+        let last = self.values.get("newest_at").and_then(Value::as_u64);
+        last.is_none_or(|last| seconds(now).abs_diff(last) >= 24 * 60 * 60)
+    }
+
+    pub fn set_newest(&mut self, now: SystemTime) -> io::Result<()> {
+        self.set("newest_at", seconds(now).into())
+    }
+
     /// The vault the user opened last, if it is still a folder.
     pub fn vault(&self) -> Option<PathBuf> {
         self.remembered().filter(|folder| folder.is_dir())
@@ -80,8 +104,15 @@ impl Settings {
     }
 }
 
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     const FILE: &str = "settings.json";
@@ -117,6 +148,19 @@ mod tests {
         let settings = Settings::read(dir.path().join(FILE));
         assert_eq!(settings.vault(), None);
         assert_eq!(settings.missing_vault(), Some(vault));
+    }
+
+    #[test]
+    fn a_newer_version_is_looked_for_once_a_day() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = SystemTime::now();
+        let mut settings = Settings::default();
+        assert!(settings.updates() && settings.check_is_due(now));
+        settings.set_newest(now).unwrap();
+        assert!(!settings.check_is_due(now + day / 2));
+        assert!(settings.check_is_due(now + day));
+        // A clock that was set back does not stop it.
+        assert!(settings.check_is_due(now - day * 2));
     }
 
     #[test]

@@ -19,7 +19,10 @@ neon-kamio.workspace = true
 neon-vault.workspace = true
 notify = "9"
 serde_json.workspace = true
+sha2 = "0.10"
 trash = "5.4.2"
+# The system's TLS, so nothing more is built in.
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 
 # Compiles shaders at launch, so building does not need the full Xcode.
 [target.'cfg(target_os = "macos")'.dependencies]

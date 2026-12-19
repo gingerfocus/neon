@@ -37,6 +37,18 @@ on. Agents get the same one. File › Open Vault… (⌘O) changes it for both, 
 not signed with a Developer ID, so build it on the Mac that will run it: macOS blocks
 a downloaded copy.
 
+### Updates
+
+The Mac app looks for a newer release on GitHub when it starts, once a day at most, and
+offers it above the window's contents. **Install and Restart** downloads it, checks it,
+puts it in place of the old app and opens it; your text is saved first. If anything is
+wrong, the old app stays. Neon › Check for Updates… looks right away, and Neon › Check
+Every Day turns the daily look off. The request says nothing about you or your notes.
+
+Neon accepts only the disk image for your processor from this repository's releases, and
+only if it has the checksum that GitHub lists. Without a Developer ID there is no
+signature that proves who built it, so you trust this repository and GitHub.
+
 Anywhere else, or for the commands alone (Linux should build but is not tested yet):
 
 ```sh
@@ -144,4 +156,15 @@ server uses the vault you chose in Neon, and follows when you open another.
 cargo test
 cargo clippy --all-targets -- -D warnings
 NEON_PICTURES=/tmp/neon cargo test -p neon --test pictures   # draw the window to PNGs
+```
+
+### Releasing
+
+Set the version in `Cargo.toml`, then build the disk image and attach it to the release.
+The tag must be `v` and the version, and the image must keep its name, or the app will not
+offer it. One image serves one kind of processor.
+
+```sh
+packaging/mac.sh
+gh release create v0.3.0 target/mac/Neon-0.3.0-arm64.dmg
 ```
