@@ -1,16 +1,2 @@
-# build
-/.zig-cache
-/zig-out
-**/zig-pkg
-/.direnv
-/result
-
-/docs/*.pdf
-
-# logs
-/neomacs.log
-
-/sub/luma
-/sub/surf
-
-activate-windows.png
+/target
+/.claude/worktrees

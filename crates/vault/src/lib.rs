@@ -1,0 +1,18 @@
+//! A vault: a plain folder of Markdown notes that link to each other with
+//! `[[wikilinks]]`.
+//!
+//! The files are the only state. Other programs, such as Obsidian, git or an
+//! agent, may change them at any time, so reads go to disk and writes carry the
+//! [`Revision`] they were based on.
+
+mod error;
+mod index;
+mod link;
+mod path;
+mod vault;
+
+pub use error::{Error, Result};
+pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution};
+pub use link::{Link, links};
+pub use path::NotePath;
+pub use vault::{Entry, Note, Revision, Vault};
