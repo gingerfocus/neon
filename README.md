@@ -96,7 +96,20 @@ is still online. **Missing on Kamio** means none of the saved addresses appear
 in this account. **Refresh** checks again, including uploads made outside Neon.
 Removing an upload leaves local files intact. Another copy may keep the URL live.
 
-Web pages and PDFs need a Mac for now.
+Web pages, PDFs and previews need a Mac for now.
+
+## Typst
+
+A `.typ` file opens as text. **Preview**, above it, shows it typeset in a window like a
+web page's, and follows each change you or an agent saves. A mistake is shown above the
+last good version, with its line. Agents can publish Typst too, and it is linked as
+`[[Paper.typ]]`.
+
+The preview uses Typst's own HTML output, which is
+[unfinished](https://github.com/typst/typst/issues/5512): text, equations, tables, figures
+and images work, but page layout is left out. A document can use other files in the vault,
+but nothing outside it, and no packages such as `@preview/cetz`, because Neon does not
+download them.
 
 ## PDFs
 
@@ -113,7 +126,8 @@ not read the text inside, and gives an agent the file's path instead.
 | Anywhere else | Your notes, however you like to keep them |
 
 An agent's document is a normal note. Its front matter says who made it, when, and
-which notes it was based on. In a web page, a comment at the top says the same.
+which notes it was based on. In a web page or a Typst document, a comment at the top
+says the same.
 
 ## Connect an agent
 
@@ -133,7 +147,7 @@ server uses the vault you chose in Neon, and follows when you open another.
 | `read` | Returns a note and its revision |
 | `links` | Shows links out, links in, and links that lead nowhere |
 | `list` | Shows the inbox and the folders |
-| `publish` | Puts a new document in the inbox, as Markdown or a web page |
+| `publish` | Puts a new document in the inbox, as Markdown, Typst or a web page |
 | `update` | Replaces the body of a document an agent published |
 
 ## Layout
@@ -142,6 +156,7 @@ server uses the vault you chose in Neon, and follows when you open another.
 |---|---|
 | `crates/vault` | Notes on disk, wikilinks, backlinks, search, moves and the inbox |
 | `crates/kamio` | Signing in to Kamio and publishing a page there |
+| `crates/typst` | Turning a Typst document into a web page |
 | `crates/mcp` | `neon-mcp`, the MCP server |
 | `crates/app` | `neon`, the window |
 

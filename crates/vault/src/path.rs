@@ -15,6 +15,8 @@ pub enum Kind {
     Markdown,
     /// A web page.
     Html,
+    /// A Typst document. Text, which Neon shows as a web page too.
+    Typst,
     /// Not text: [`crate::Vault::read`] refuses it, [`crate::Vault::bytes`] does not.
     Pdf,
 }
@@ -27,6 +29,8 @@ impl Kind {
             Some(Self::Markdown)
         } else if name.ends_with(".html") {
             Some(Self::Html)
+        } else if name.ends_with(".typ") {
+            Some(Self::Typst)
         } else {
             let (_, ending) = name.rsplit_once('.')?;
             ending.eq_ignore_ascii_case("pdf").then_some(Self::Pdf)
@@ -198,7 +202,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pdf_is_a_document_whatever_the_case_of_its_ending() {
+    fn typst_and_pdf_files_are_documents_whatever_the_case_of_a_pdf() {
+        let paper = FolderPath::root().note("Paper.typ").unwrap();
+        assert_eq!((paper.kind(), paper.name()), (Kind::Typst, "Paper.typ"));
         for name in ["Paper.pdf", "SCAN 12.PDF"] {
             let path = FolderPath::root().note(name).unwrap();
             assert_eq!((path.kind(), path.name()), (Kind::Pdf, name));

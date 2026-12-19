@@ -16,6 +16,7 @@ futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false }
 lsp-types = "=0.97.0"
 neon-kamio.workspace = true
+neon-typst.workspace = true
 neon-vault.workspace = true
 notify = "9"
 serde_json.workspace = true

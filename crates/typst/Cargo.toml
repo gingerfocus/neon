@@ -1,0 +1,22 @@
+[package]
+name = "neon-typst"
+description = "Turns a vault's Typst documents into web pages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff.workspace = true
+neon-vault.workspace = true
+# HTML output is unstable and may change in any release, so these are exact.
+typst = "=0.15.1"
+typst-assets = { version = "=0.15.1", features = ["fonts"] }
+typst-html = "=0.15.1"
+
+[dev-dependencies]
+tempfile.workspace = true

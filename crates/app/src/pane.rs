@@ -28,7 +28,7 @@ use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, LocationLink,
     Range as LspRange, TextEdit, Uri,
 };
-use neon_vault::{Error, NotePath, links};
+use neon_vault::{Error, Kind, NotePath, links};
 
 use modal::Modal;
 
@@ -43,6 +43,8 @@ pub enum PaneEvent {
     Follow(NotePath),
     /// The user followed a link to a note that does not exist. Make it and open it.
     Create(NotePath),
+    /// Show this Typst document typeset.
+    Preview(NotePath),
     /// The pane closed its note because the file is gone and the user let it go.
     Closed,
     /// Vim's ctrl-o, ctrl-i and `:q`.
@@ -187,6 +189,12 @@ impl Pane {
         let text = document.saved().to_owned();
         self.document = Some(document);
         self.current.replace(Some(path.clone()));
+        let language = match path.kind() {
+            Kind::Markdown => "markdown",
+            _ => "text",
+        };
+        self.editor
+            .update(cx, |state, cx| state.set_highlighter(language, cx));
         self.set_text(&text, window, cx);
         self.edited = false;
         self.banner = None;
@@ -461,7 +469,12 @@ impl Pane {
 
     fn relink_now(&mut self, cx: &mut Context<Self>) {
         let text = self.text(cx);
-        let spans = self.library.read(cx).spans(&text);
+        let is_note = |path: &NotePath| path.kind() == Kind::Markdown;
+        let spans = if self.path().is_some_and(is_note) {
+            self.library.read(cx).spans(&text)
+        } else {
+            Vec::new()
+        };
         let (link, muted) = {
             let theme = cx.theme();
             (theme.blue, theme.muted_foreground)
@@ -541,6 +554,7 @@ fn new_editor(
     }));
     lsp.completion_provider = Some(Rc::new(NameCompletion {
         library: library.clone(),
+        current: current.clone(),
     }));
     lsp.show_document = Some(show_link(pane.clone()));
     state
@@ -634,6 +648,7 @@ fn show_link(pane: WeakEntity<Pane>) -> ShowDocumentHandler {
 /// Offers note names inside `[[`.
 struct NameCompletion {
     library: Entity<Library>,
+    current: Rc<RefCell<Option<NotePath>>>,
 }
 
 impl CompletionProvider for NameCompletion {
@@ -645,7 +660,12 @@ impl CompletionProvider for NameCompletion {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let items = name_items(text, offset, self.library.read(cx));
+        let is_note = |path: &NotePath| path.kind() == Kind::Markdown;
+        let items = if self.current.borrow().as_ref().is_some_and(is_note) {
+            name_items(text, offset, self.library.read(cx))
+        } else {
+            Vec::new()
+        };
         Task::ready(Ok(CompletionResponse::Array(items)))
     }
 
@@ -868,13 +888,22 @@ impl Pane {
         )
     }
 
-    fn header(&self, cx: &App) -> impl IntoElement + use<> {
+    fn preview(&mut self, cx: &mut Context<Self>) {
+        if self.write(cx)
+            && let Some(path) = self.path().cloned()
+        {
+            cx.emit(PaneEvent::Preview(path));
+        }
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let (name, folder) = self
             .path()
             .map(|path| (path.name().to_owned(), path.folder().to_owned()))
             .unwrap_or_default();
         let state = if self.edited { "Edited" } else { "" };
+        let typeset = self.path().is_some_and(|path| path.kind() == Kind::Typst);
         div()
             .h(px(44.))
             .flex_none()
@@ -886,6 +915,11 @@ impl Pane {
             .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
             .child(div().text_color(muted).child(folder))
             .child(div().ml_auto().text_color(muted).child(state))
+            .children(typeset.then(|| {
+                pane_button(&cx.entity(), "preview", "Preview", |pane, _, cx| {
+                    pane.preview(cx);
+                })
+            }))
     }
 
     fn note(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

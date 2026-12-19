@@ -1,4 +1,4 @@
-//! A window that shows one web page or PDF from the vault.
+//! A window that shows one web page, PDF or typeset document from the vault.
 
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use gpui_kit::{
     SharedString, Task, WeakEntity, Window, component::ActiveTheme as _, div, prelude::*,
 };
 use neon_kamio::Client;
-use neon_vault::{Kind, NotePath, Result, Revision, Vault, page};
+use neon_vault::{Kind, NotePath, Revision, Vault, page};
 
 use crate::{
     publish::PublishBar,
@@ -33,7 +33,9 @@ pub struct Viewer {
     #[cfg(target_os = "macos")]
     view: Option<Entity<gpui_webview::WebView>>,
     problem: Option<SharedString>,
-    /// `None` for a PDF, which Neon does not publish.
+    /// Typesets a Typst document off the main thread.
+    typesetting: Task<()>,
+    /// `None` for a document that Neon does not publish.
     bar: Option<Entity<PublishBar>>,
     /// The window to ask about quitting, since it may hold unsaved text.
     main: (AnyWindowHandle, WeakEntity<Workspace>),
@@ -76,6 +78,7 @@ impl Viewer {
             #[cfg(target_os = "macos")]
             view: None,
             problem: None,
+            typesetting: Task::ready(()),
             main,
             focus: cx.focus_handle(),
             _links: asking,
@@ -86,7 +89,7 @@ impl Viewer {
                 .update(cx, |viewer, cx| viewer.close(window, cx))
                 .is_err()
         });
-        viewer.read();
+        viewer.load(cx);
         viewer.refresh_bar(cx);
         viewer.show(links, window, cx);
         viewer.focus.focus(window, cx);
@@ -131,7 +134,31 @@ impl Viewer {
 
     /// Shows the file again if it changed. One that is gone stays on screen.
     pub fn check_disk(&mut self, cx: &mut Context<Self>) {
-        if self.read() {
+        self.load(cx);
+    }
+
+    /// Reads the file, and shows it once it is ready if it changed. A Typst document
+    /// may use other files, so it is typeset again whatever changed.
+    fn load(&mut self, cx: &mut Context<Self>) {
+        if self.path.kind() != Kind::Typst {
+            let content = self.content().map_err(|error| error.to_string());
+            return self.loaded(content, cx);
+        }
+        let (vault, path) = (self.vault.clone(), self.path.clone());
+        let typeset = cx
+            .background_executor()
+            .spawn(async move { neon_typst::page(&vault, &path) });
+        self.typesetting = cx.spawn(async move |this, cx| {
+            let page = typeset.await.map(|html| {
+                let revision = Revision::of(&html);
+                (Content::Html(html.into()), revision)
+            });
+            this.update(cx, |this, cx| this.loaded(page, cx)).ok();
+        });
+    }
+
+    fn loaded(&mut self, content: Result<(Content, Revision), String>, cx: &mut Context<Self>) {
+        if self.take(content) {
             // Its text may be newer than what is on Kamio.
             self.refresh_bar(cx);
             #[cfg(target_os = "macos")]
@@ -144,14 +171,21 @@ impl Viewer {
         }
     }
 
-    /// Reads the file. Returns whether there is something new to show.
-    fn read(&mut self) -> bool {
-        match self.content() {
-            Ok((_, revision)) if self.shown.as_ref() == Some(&revision) => false,
+    /// Takes what was read. Returns whether there is something new to show.
+    fn take(&mut self, content: Result<(Content, Revision), String>) -> bool {
+        match content {
+            Ok((_, revision)) if self.shown.as_ref() == Some(&revision) => {
+                // A mistake in a Typst document may be gone again.
+                self.problem.take().is_some()
+            }
             Ok((content, revision)) => {
                 self.page.replace(content);
                 self.shown = Some(revision);
                 self.problem = None;
+                true
+            }
+            Err(error) if self.path.kind() == Kind::Typst => {
+                self.problem = Some(error.into());
                 true
             }
             Err(_) if self.shown.is_some() => false,
@@ -162,7 +196,7 @@ impl Viewer {
         }
     }
 
-    fn content(&self) -> Result<(Content, Revision)> {
+    fn content(&self) -> neon_vault::Result<(Content, Revision)> {
         if self.path.kind() == Kind::Pdf {
             let (bytes, revision) = self.vault.bytes(&self.path)?;
             return Ok((Content::Pdf(bytes.into()), revision));
@@ -201,6 +235,13 @@ impl Viewer {
         _: &mut Context<Self>,
     ) {
         self.problem = Some("Neon shows web pages and PDFs only on a Mac for now.".into());
+    }
+
+    /// The page on screen and the message above it.
+    #[cfg(test)]
+    pub fn shown(&self) -> (String, Option<String>) {
+        let problem = self.problem.as_ref().map(ToString::to_string);
+        (self.page.text().to_string(), problem)
     }
 
     #[cfg(target_os = "macos")]
@@ -265,7 +306,7 @@ impl Render for Viewer {
             .children(
                 self.problem
                     .clone()
-                    .map(|problem| div().p_4().text_sm().child(problem)),
+                    .map(|problem| div().flex_none().p_4().text_sm().child(problem)),
             );
         #[cfg(target_os = "macos")]
         let shown = shown.children(

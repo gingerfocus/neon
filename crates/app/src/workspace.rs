@@ -59,7 +59,7 @@ pub struct Workspace {
     reading: Option<Task<()>>,
     /// Something changed while reading, so what is being read may be old.
     stale: bool,
-    /// The windows showing web pages and PDFs.
+    /// The windows showing web pages, PDFs and typeset documents.
     viewers: Vec<(AnyWindowHandle, WeakEntity<Viewer>)>,
     /// The page whose window is on its way, so a double click opens only one.
     opening: Option<NotePath>,
@@ -271,6 +271,7 @@ impl Workspace {
         match event {
             PaneEvent::Follow(path) => self.visit(path, window, cx),
             PaneEvent::Create(path) => self.create(path, window, cx),
+            PaneEvent::Preview(path) => self.open_page(path, window, cx),
             PaneEvent::Closed => self.select_open_note(cx),
             PaneEvent::Back => self.go_back(&Back, window, cx),
             PaneEvent::Forward => self.go_forward(&Forward, window, cx),
@@ -298,7 +299,7 @@ impl Workspace {
     /// Opens a note and remembers the one before it, for Back. A web page or
     /// a PDF opens in a window of its own instead.
     pub fn visit(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
-        if path.kind() != Kind::Markdown {
+        if matches!(path.kind(), Kind::Html | Kind::Pdf) {
             return self.open_page(path, window, cx);
         }
         let before = self.pane.read(cx).path().cloned();
@@ -310,7 +311,7 @@ impl Workspace {
         }
     }
 
-    /// Shows a web page or a PDF, in the window that already has it if there is one.
+    /// Shows a web page, a PDF or a typeset document, in the window that already has it if there is one.
     fn open_page(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
         let mut found = false;
         self.for_viewers(cx, |viewer, window, _| {
@@ -713,8 +714,8 @@ fn note_named(folder: &FolderPath, name: &str) -> Option<NotePath> {
     folder.note(&tidy(name)?).ok()
 }
 
-/// The path after the user renames `path` to `name`. A web page or a PDF stays one,
-/// however its new name is typed.
+/// The path after the user renames `path` to `name`. Anything but a note stays what it
+/// is, however its new name is typed.
 fn renamed(path: &NotePath, name: &str) -> Option<NotePath> {
     let folder = folder_of(path);
     let to = note_named(&folder, name)?;
@@ -1274,6 +1275,39 @@ mod tests {
         assert!(!fixture.dir.path().join("New.pdf").exists());
     }
 
+    #[gpui_kit::test]
+    fn a_typst_document_opens_as_text_and_its_preview_follows_it(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("Paper.typ", "= One\n[[x]]")]);
+        fixture.act(cx, |window, cx| window.click("note:Paper.typ", cx));
+        assert_eq!(fixture.open_note(cx).unwrap(), "Paper.typ");
+        assert_eq!(cx.windows().len(), 1);
+        // What is on screen is saved first.
+        fixture.act(cx, |window, cx| window.input("= New\n", cx));
+        fixture.act(cx, |window, cx| window.click("preview", cx));
+        assert_eq!(fixture.read("Paper.typ"), "= New\n= One\n[[x]]");
+        let shown = |cx: &mut TestAppContext| {
+            let mut shown = Vec::new();
+            fixture.run(cx, |workspace, _, cx| {
+                workspace.for_viewers(cx, |viewer, _, _| shown.push(viewer.shown()));
+            });
+            shown
+        };
+        let [(html, None)] = &shown(cx)[..] else {
+            panic!("one window without a problem");
+        };
+        assert!(html.contains("New</h"), "{html}");
+
+        // A mistake is told, and the last good version stays.
+        fs::write(fixture.dir.path().join("Paper.typ"), "#nope").unwrap();
+        fixture.run(cx, |workspace, window, cx| workspace.reload(window, cx));
+        cx.run_until_parked();
+        let [(same, Some(problem))] = &shown(cx)[..] else {
+            panic!("one window with a problem");
+        };
+        assert_eq!(same, html);
+        assert!(problem.contains("Line 1: unknown variable"), "{problem}");
+    }
+
     #[test]
     fn a_page_or_a_pdf_keeps_its_ending_when_renamed() {
         for (path, name, to) in [
@@ -1281,6 +1315,7 @@ mod tests {
             ("F/A.html", "B.html", "F/B.html"),
             ("F/A.PDF", "B", "F/B.PDF"),
             ("F/A.pdf", "v1.2", "F/v1.2.pdf"),
+            ("F/A.typ", "B", "F/B.typ"),
             ("F/A.md", "B", "F/B.md"),
         ] {
             assert_eq!(renamed(&note(path), name), Some(note(to)), "{path} {name}");

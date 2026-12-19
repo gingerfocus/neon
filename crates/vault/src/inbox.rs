@@ -2,7 +2,7 @@ use std::{collections::HashSet, time::SystemTime};
 
 use jiff::Timestamp;
 
-use crate::{Error, Link, Note, NotePath, Result, Revision, Vault, front_matter, links};
+use crate::{Error, Kind, Link, Note, NotePath, Result, Revision, Vault, front_matter, links};
 
 /// The folder where agents' work arrives.
 pub const INBOX: &str = "Inbox";
@@ -20,6 +20,7 @@ pub enum Format {
     #[default]
     Markdown,
     Html,
+    Typst,
 }
 
 /// Something an agent wants to publish.
@@ -28,7 +29,7 @@ pub struct NewAsset {
     pub format: Format,
     /// Becomes the file name, so it is also what links to the asset use.
     pub title: String,
-    /// Markdown without front matter, or a whole HTML document.
+    /// Markdown without front matter, a whole HTML document, or Typst.
     pub body: String,
     /// Who made it, such as `Claude`.
     pub agent: String,
@@ -36,8 +37,8 @@ pub struct NewAsset {
     pub sources: Vec<String>,
 }
 
-/// Where an asset came from, read from its front matter or, for a page, from
-/// the comment at its top.
+/// Where an asset came from, read from its front matter or, for a page or a Typst
+/// document, from the comment at its top.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provenance {
     pub agent: String,
@@ -62,12 +63,13 @@ impl Provenance {
     fn of(text: &str) -> Option<Self> {
         let block = front_matter::split(text)
             .0
-            .or(front_matter::split_comment(text).0)?;
+            .or(front_matter::split_comment(text, front_matter::HTML).0)
+            .or(front_matter::split_comment(text, front_matter::TYPST).0)?;
         Self::parse(block)
     }
 
-    /// Reads the provenance of a note. A page is read from its comment only and a
-    /// Markdown note from its front matter only, so neither form passes for the other.
+    /// Reads the provenance of a note. A Markdown note is read from its front
+    /// matter only, and any other from its comment only, so no form passes for another.
     pub fn of_note(note: &Note) -> Option<Self> {
         Self::parse(provenance_block(&note.path, &note.text)?)
     }
@@ -96,7 +98,7 @@ impl Provenance {
 /// A page's document without Neon's provenance comment, so the agent's name and
 /// sources are not shown or uploaded. Text that is not an asset page is returned whole.
 pub fn page(text: &str) -> &str {
-    match front_matter::split_comment(text) {
+    match front_matter::split_comment(text, front_matter::HTML) {
         (Some(block), body) if is_asset_block(block) => body,
         _ => text,
     }
@@ -133,10 +135,11 @@ impl Vault {
         loop {
             let stem = numbered(&title, number);
             number += 1;
-            // A page keeps its ending in its name, as in `Report.html`.
+            // Any but a note keeps its ending in its name, as in `Report.html`.
             let (name, file) = match asset.format {
                 Format::Markdown => (stem.clone(), format!("{stem}.md")),
                 Format::Html => (format!("{stem}.html"), format!("{stem}.html")),
+                Format::Typst => (format!("{stem}.typ"), format!("{stem}.typ")),
             };
             if taken.contains(&name.to_lowercase()) {
                 continue;
@@ -164,10 +167,11 @@ impl Vault {
                 current: note.revision,
             });
         }
-        let format = if path.is_html() {
-            Format::Html
-        } else {
-            Format::Markdown
+        let format = match path.kind() {
+            Kind::Markdown => Format::Markdown,
+            Kind::Html => Format::Html,
+            Kind::Typst => Format::Typst,
+            Kind::Pdf => return Err(Error::NotUtf8(path.clone())),
         };
         let body = asset_body(format, body)?;
         let block = provenance_block(&note.path, &note.text).unwrap_or_default();
@@ -214,11 +218,11 @@ impl Vault {
 
 /// The links a note makes, with ranges into its whole text.
 ///
-/// A page's document is markup and script, where `[[1,2]]` is not a link, so
-/// only the links in an asset page's comment count: its sources. Their targets
+/// Pages and Typst are code as much as text, where `[[1,2]]` is not a link, so
+/// only the links in an asset's comment count: its sources. Their targets
 /// are unescaped, but their ranges stay in the raw text, which is what an edit splices.
 pub(crate) fn note_links(note: &Note) -> Vec<Link> {
-    if !note.path.is_html() {
+    if note.path.kind() == Kind::Markdown {
         return links(&note.text);
     }
     let Some(block) = provenance_block(&note.path, &note.text) else {
@@ -237,10 +241,11 @@ pub(crate) fn note_links(note: &Note) -> Vec<Link> {
 
 /// The provenance block at the top of a note, if it has one of the form its path implies.
 fn provenance_block<'a>(path: &NotePath, text: &'a str) -> Option<&'a str> {
-    if path.is_html() {
-        front_matter::split_comment(text).0
-    } else {
-        front_matter::split(text).0
+    match path.kind() {
+        Kind::Markdown => front_matter::split(text).0,
+        Kind::Html => front_matter::split_comment(text, front_matter::HTML).0,
+        Kind::Typst => front_matter::split_comment(text, front_matter::TYPST).0,
+        Kind::Pdf => None,
     }
 }
 
@@ -256,6 +261,7 @@ fn asset_body(format: Format, body: &str) -> Result<String> {
     match format {
         Format::Markdown => markdown_body(body),
         Format::Html => page_body(body),
+        Format::Typst => Ok(format!("{}\n", body.trim())),
     }
 }
 
@@ -289,7 +295,7 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 }
 
 /// The asset's text: its provenance, then its body. A note's provenance is
-/// front matter; a page's is a comment, so the page stays whole after it.
+/// front matter; any other's is a comment, so the document stays whole after it.
 fn asset_text(
     format: Format,
     agent: &str,
@@ -308,14 +314,19 @@ fn asset_text(
             lines.push_str(&format!("  - {link}\n"));
         }
     }
-    match format {
-        Format::Markdown => format!("---\n{lines}---\n\n{body}"),
-        Format::Html => format!("<!--\n{}-->\n{body}", front_matter::for_comment(&lines)),
-    }
+    let (open, close) = match format {
+        Format::Markdown => return format!("---\n{lines}---\n\n{body}"),
+        Format::Html => front_matter::HTML,
+        Format::Typst => front_matter::TYPST,
+    };
+    format!(
+        "{open}\n{}{close}\n{body}",
+        front_matter::for_comment(&lines)
+    )
 }
 
 /// The note name a title becomes: no forbidden or control characters, single
-/// spaces, no leading or trailing dots, no `.md` or `.html`, at most [`MAX_NAME`] bytes.
+/// spaces, no leading or trailing dots, no document's ending, at most [`MAX_NAME`] bytes.
 fn file_title(title: &str) -> Result<String> {
     let spaced: String = title
         .chars()
@@ -375,9 +386,9 @@ fn link_target(text: &str) -> String {
     inner.split('|').next().unwrap_or("").trim().to_string()
 }
 
-/// `text` without a trailing `.md` or `.html`, ignoring case.
+/// `text` without a trailing `.md`, `.html` or `.typ`, ignoring case.
 fn strip_ending(text: &str) -> &str {
-    for ending in [".md", ".html"] {
+    for ending in [".md", ".html", ".typ"] {
         let Some(at) = text.len().checked_sub(ending.len()) else {
             continue;
         };
@@ -841,6 +852,36 @@ mod tests {
         assert!(text.contains("\nsources:\n  - \"[[Orbits]]\"\n-->\n<!DOCTYPE html>"));
         assert!(text.ends_with(DOCUMENT));
         assert_eq!(revision, Revision::of(&text));
+    }
+
+    #[test]
+    fn a_typst_document_keeps_its_provenance_in_a_comment_that_nothing_closes_early() {
+        let (_dir, vault) = open();
+        let asset = NewAsset {
+            format: Format::Typst,
+            title: "Orbits.typ".into(),
+            body: "\n= Orbits\n#grid([[x]])\n\n".into(),
+            agent: "Cla*/ude".into(),
+            sources: vec!["Two */ bodies".into()],
+        };
+        let (path, revision) = vault.publish(&asset).expect("publish");
+        assert_eq!(path.as_str(), "Inbox/Orbits.typ");
+        let note = vault.read(&path).expect("read");
+        assert!(note.text.starts_with("/*\nneon: asset\n"));
+        assert_eq!(note.text.matches("*/").count(), 1, "{}", note.text);
+        assert!(note.text.ends_with("*/\n= Orbits\n#grid([[x]])\n"));
+        let known = Provenance::of_note(&note).expect("provenance");
+        assert_eq!(known.agent, "Cla*/ude");
+        assert_eq!(known.sources, ["Two */ bodies"]);
+        let targets: Vec<_> = note_links(&note).into_iter().map(|l| l.target).collect();
+        assert_eq!(targets, ["Two */ bodies"]);
+
+        vault.update_asset(&path, "new", &revision).expect("update");
+        let updated = vault.read(&path).expect("read").text;
+        assert_eq!(
+            updated,
+            note.text.replace("= Orbits\n#grid([[x]])\n", "new\n")
+        );
     }
 
     #[test]

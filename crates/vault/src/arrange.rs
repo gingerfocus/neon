@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    Error, FolderPath, INBOX, Index, Link, Names, Note, NotePath, Resolution, Result, Vault,
+    Error, FolderPath, INBOX, Index, Kind, Link, Names, Note, NotePath, Resolution, Result, Vault,
     front_matter,
     inbox::note_links,
     vault::{io_at, same_file, sync_parent},
@@ -234,10 +234,10 @@ fn spelling(names: &Names, path: &NotePath) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `text` as it must be written in the note: a page's comment is a quoted
+/// `text` as it must be written in the note: a comment's sources are a quoted
 /// scalar, so its characters are escaped the way front matter escapes them.
 fn in_text(note: &Note, text: String) -> String {
-    if note.path.is_html() {
+    if note.path.kind() != Kind::Markdown {
         front_matter::for_comment(&front_matter::escape(&text))
     } else {
         text
