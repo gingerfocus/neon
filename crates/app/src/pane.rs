@@ -4,6 +4,8 @@
 //! installs: ⌘-S saves. ⌘-Enter follows the link at the cursor, through the
 //! editor's own Enter event.
 
+mod modal;
+
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
 use gpui_kit::{
@@ -28,6 +30,8 @@ use lsp_types::{
 };
 use neon_vault::{Error, NotePath, links};
 
+use modal::Modal;
+
 use crate::{
     document::{Disk, Document},
     library::{Library, Target},
@@ -41,6 +45,10 @@ pub enum PaneEvent {
     Create(NotePath),
     /// The pane closed its note because the file is gone and the user let it go.
     Closed,
+    /// Vim's ctrl-o, ctrl-i and `:q`.
+    Back,
+    Forward,
+    Quit,
 }
 
 gpui_kit::actions!(note_pane, [Save]);
@@ -80,6 +88,12 @@ pub struct Pane {
     editor: Entity<EditorState>,
     /// The link underlines, updated after edits and after the library changes.
     links: TextDecorationCollection,
+    /// Vim's block cursor.
+    block: TextDecorationCollection,
+    /// What `block` shows.
+    drawn_block: Option<TextDecoration>,
+    /// Vim keys, if they are on.
+    modal: Option<Modal>,
     document: Option<Document>,
     /// The open note's path, for the editor's providers, which cannot see the pane.
     current: Rc<RefCell<Option<NotePath>>>,
@@ -101,19 +115,36 @@ impl Pane {
         let pane = cx.weak_entity();
         let current = Rc::new(RefCell::new(None));
         let editor = cx.new(|cx| new_editor(&library, &pane, &current, window, cx));
-        let links = editor.update(cx, |state, cx| {
-            state.create_decorations_collection(Vec::new(), cx)
+        let (links, block) = editor.update(cx, |state, cx| {
+            let links = state.create_decorations_collection(Vec::new(), cx);
+            (links, state.create_decorations_collection(Vec::new(), cx))
+        });
+        let (this, here) = (cx.weak_entity(), window.window_handle());
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let used = window.window_handle() == here
+                && this
+                    .update(cx, |pane, cx| pane.vim_key(&event.keystroke, window, cx))
+                    .unwrap_or(false);
+            if used {
+                cx.stop_propagation();
+            }
         });
         let subscriptions = vec![
             cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
                 this.on_editor_event(event, cx);
             }),
             cx.observe(&library, |this, _, cx| this.relink_now(cx)),
+            // A click or a drag moves the cursor too.
+            cx.observe(&editor, |this, _, cx| this.draw_block(cx)),
+            keys,
         ];
         Self {
             library,
             editor,
             links,
+            block,
+            drawn_block: None,
+            modal: None,
             document: None,
             current,
             edited: false,
@@ -390,6 +421,7 @@ impl Pane {
                 self.edited = true;
                 self.schedule_autosave(cx);
                 self.schedule_relink(cx);
+                self.redraw_block(cx);
                 cx.notify();
             }
             InputEvent::PressEnter {
@@ -466,6 +498,10 @@ impl Pane {
         self.editor
             .update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
         self.edited = false;
+        if let Some(modal) = &mut self.modal {
+            modal.reset();
+        }
+        self.redraw_block(cx);
         self.relink_now(cx);
     }
 
@@ -860,6 +896,7 @@ impl Pane {
             .child(self.header(cx))
             .children(self.banner_row(cx))
             .child(body)
+            .children(self.status_line(cx))
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1141,7 +1178,10 @@ mod tests {
         for kilobytes in [10, 15, 190, 1024] {
             let text = line.repeat(kilobytes * 1024 / line.len());
             let fixture = setup(cx, &[("A.md", &text)]);
-            fixture.with_pane(cx, |pane, window, cx| pane.open(&note("A.md"), window, cx));
+            fixture.with_pane(cx, |pane, window, cx| {
+                pane.set_vim(true, cx);
+                pane.open(&note("A.md"), window, cx)
+            });
             let mut times: Vec<f64> = (0..60)
                 .map(|_| {
                     let start = std::time::Instant::now();
@@ -1154,6 +1194,13 @@ mod tests {
             println!(
                 "{kilobytes} KB: a key takes {:.1} ms, at worst {:.1} ms",
                 times[30], times[59]
+            );
+            let start = std::time::Instant::now();
+            cx.update_window(fixture.handle(), |_, window, cx| window.press("j", cx))
+                .unwrap();
+            println!(
+                "  a Vim motion: {:.1} ms",
+                start.elapsed().as_secs_f64() * 1000.
             );
             let start = std::time::Instant::now();
             fixture.with_pane(cx, |pane, _, cx| pane.relink_now(cx));
@@ -1551,5 +1598,113 @@ mod tests {
             "claude mcp add neon -- neon-mcp --vault '/Users/me/Notes'"
         );
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    /// Presses keys written as `cw`, with special ones as `<escape>`.
+    fn vim(fixture: &Fixture, cx: &mut TestAppContext, keys: &str) {
+        let mut rest = keys;
+        while !rest.is_empty() {
+            let (key, after) = match rest.strip_prefix('<') {
+                Some(named) => named.split_once('>').unwrap(),
+                None => rest.split_at(1),
+            };
+            let key = match key {
+                " " => "space".to_owned(),
+                key if key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase() => {
+                    format!("shift-{}", key.to_lowercase())
+                }
+                key => key.to_owned(),
+            };
+            cx.update_window(fixture.handle(), |_, window, cx| {
+                window.press(&key, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            rest = after;
+        }
+    }
+
+    fn vim_setup(cx: &mut TestAppContext, text: &str) -> Fixture {
+        let fixture = setup(cx, &[("A.md", text), ("B.md", "b")]);
+        fixture.pane.update(cx, |pane, cx| pane.set_vim(true, cx));
+        assert!(fixture.open(cx, "A.md"));
+        fixture
+    }
+
+    #[gpui_kit::test]
+    fn vim_keys_edit_and_typing_goes_to_the_editor(cx: &mut TestAppContext) {
+        let fixture = vim_setup(cx, "one two three\nnext\n");
+        vim(&fixture, cx, "wcw");
+        fixture.type_text(cx, "2");
+        vim(&fixture, cx, "<escape>");
+        assert_eq!(fixture.text(cx), "one 2 three\nnext\n");
+        vim(&fixture, cx, "w.");
+        assert_eq!(fixture.text(cx), "one 2 2\nnext\n");
+        vim(&fixture, cx, "ddp");
+        assert_eq!(fixture.text(cx), "next\none 2 2\n");
+    }
+
+    #[gpui_kit::test]
+    fn vim_undo_takes_back_a_whole_change(cx: &mut TestAppContext) {
+        let fixture = vim_setup(cx, "one two\n");
+        vim(&fixture, cx, "cw");
+        fixture.type_text(cx, "1");
+        fixture.type_text(cx, "0");
+        vim(&fixture, cx, "<escape>o");
+        fixture.type_text(cx, "more");
+        vim(&fixture, cx, "<escape>");
+        assert_eq!(fixture.text(cx), "10 two\nmore\n");
+        vim(&fixture, cx, "u");
+        assert_eq!(fixture.text(cx), "10 two\n");
+        vim(&fixture, cx, "u");
+        assert_eq!(fixture.text(cx), "one two\n");
+        vim(&fixture, cx, "<ctrl-r>");
+        assert_eq!(fixture.text(cx), "10 two\n");
+        // Undo leaves a cursor, not a selection that the next key would act on.
+        vim(&fixture, cx, "x");
+        assert_eq!(fixture.text(cx), "0 two\n");
+    }
+
+    #[gpui_kit::test]
+    fn vim_visual_mode_selects_what_the_editor_shows(cx: &mut TestAppContext) {
+        let fixture = vim_setup(cx, "one two\nnext\n");
+        vim(&fixture, cx, "ve");
+        fixture.pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.editor.read(cx).selected_range(), 0..3);
+        });
+        vim(&fixture, cx, "<escape>Vjy");
+        vim(&fixture, cx, "P");
+        assert_eq!(fixture.text(cx), "one two\nnext\none two\nnext\n");
+    }
+
+    #[gpui_kit::test]
+    fn vim_leaves_other_keys_and_other_notes_alone(cx: &mut TestAppContext) {
+        let fixture = vim_setup(cx, "one\n");
+        vim(&fixture, cx, "x<cmd-s>");
+        assert_eq!(fixture.read("A.md"), "ne\n");
+        vim(&fixture, cx, "i");
+        assert!(fixture.open(cx, "B.md"));
+        vim(&fixture, cx, "x");
+        assert_eq!(fixture.text(cx), "", "a new note starts in normal mode");
+        fixture.pane.update(cx, |pane, cx| pane.set_vim(false, cx));
+        fixture.type_text(cx, "x");
+        assert_eq!(fixture.text(cx), "x");
+    }
+
+    #[gpui_kit::test]
+    fn vim_commands_leave_the_pane(cx: &mut TestAppContext) {
+        let fixture = vim_setup(cx, "see [[B]]\n");
+        vim(&fixture, cx, "$gd<ctrl-o>:q<enter>");
+        assert_eq!(
+            *fixture.events.borrow(),
+            [
+                PaneEvent::Follow(NotePath::new("B.md").unwrap()),
+                PaneEvent::Back,
+                PaneEvent::Quit
+            ]
+        );
+        vim(&fixture, cx, "x:w<enter>");
+        assert_eq!(fixture.read("A.md"), "see [[B]\n");
     }
 }

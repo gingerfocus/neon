@@ -1,0 +1,105 @@
+//! What the app remembers between launches. It lies outside the vault, since it
+//! belongs to this computer and not to the notes.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde_json::{Map, Value};
+
+const FILE: &str = "settings.json";
+
+/// The settings, read once at launch and written on each change. Keys that this
+/// version does not know are kept.
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    /// `None` when there is nowhere to keep them, as in tests.
+    file: Option<PathBuf>,
+    values: Map<String, Value>,
+}
+
+impl Settings {
+    /// Reads the user's settings. A missing or damaged file gives the defaults.
+    pub fn load() -> Self {
+        folder().map_or_else(Self::default, |folder| Self::read(&folder))
+    }
+
+    fn read(folder: &Path) -> Self {
+        let file = folder.join(FILE);
+        let values = fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            file: Some(file),
+            values,
+        }
+    }
+
+    /// Whether the text takes Vim keys. They are on until turned off.
+    pub fn vim(&self) -> bool {
+        self.values
+            .get("vim")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    pub fn set_vim(&mut self, on: bool) -> io::Result<()> {
+        self.set("vim", Value::Bool(on))
+    }
+
+    fn set(&mut self, key: &str, value: Value) -> io::Result<()> {
+        self.values.insert(key.to_owned(), value);
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        // Written aside and renamed, so a crash cannot leave half a file.
+        let new = file.with_extension("json.new");
+        fs::write(&new, serde_json::to_vec_pretty(&self.values)?)?;
+        fs::rename(new, file)
+    }
+}
+
+/// Where this system keeps an app's settings.
+fn folder() -> Option<PathBuf> {
+    let home = std::env::home_dir()?;
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Library/Application Support/Neon"));
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|folder| folder.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    Some(config.join("neon"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_is_there_at_the_next_launch_and_unknown_keys_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Neon");
+        let mut settings = Settings::read(&folder);
+        assert!(settings.vim());
+        settings.set_vim(false).unwrap();
+        assert!(!Settings::read(&folder).vim());
+
+        fs::write(folder.join(FILE), r#"{"later": 1}"#).unwrap();
+        Settings::read(&folder).set_vim(true).unwrap();
+        let text = fs::read_to_string(folder.join(FILE)).unwrap();
+        assert!(text.contains("later") && text.contains("vim"), "{text}");
+    }
+
+    #[test]
+    fn a_damaged_file_gives_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE), "{").unwrap();
+        assert!(Settings::read(dir.path()).vim());
+    }
+}

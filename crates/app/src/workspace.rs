@@ -26,11 +26,12 @@ use notify::RecommendedWatcher;
 use crate::{
     library::{Contents, Library},
     pane::{Pane, PaneEvent, Save},
+    settings::Settings,
     sidebar::{Item, Sidebar, SidebarEvent},
     watch::watch,
 };
 
-gpui_kit::actions!(neon, [NewNote, SwitchSide, Back, Forward, Quit]);
+gpui_kit::actions!(neon, [NewNote, SwitchSide, ToggleVim, Back, Forward, Quit]);
 
 /// Changes arrive in bursts; wait this long after the first before reading.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -39,6 +40,7 @@ pub struct Workspace {
     library: Entity<Library>,
     sidebar: Entity<Sidebar>,
     pane: Entity<Pane>,
+    settings: Settings,
     back: Vec<NotePath>,
     forward: Vec<NotePath>,
     /// Reads the vault off the main thread.
@@ -54,10 +56,19 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(library: Library, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        library: Library,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let library = cx.new(|_| library);
         let sidebar = cx.new(|cx| Sidebar::new(library.clone(), window, cx));
-        let pane = cx.new(|cx| Pane::new(library.clone(), window, cx));
+        let pane = cx.new(|cx| {
+            let mut pane = Pane::new(library.clone(), window, cx);
+            pane.set_vim(settings.vim(), cx);
+            pane
+        });
         let subscriptions = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.subscribe_in(&pane, window, Self::on_pane),
@@ -66,6 +77,7 @@ impl Workspace {
             library,
             sidebar,
             pane,
+            settings,
             back: Vec::new(),
             forward: Vec::new(),
             reading: None,
@@ -220,6 +232,9 @@ impl Workspace {
             PaneEvent::Follow(path) => self.visit(path, window, cx),
             PaneEvent::Create(path) => self.create(path, window, cx),
             PaneEvent::Closed => self.select_open_note(cx),
+            PaneEvent::Back => self.go_back(&Back, window, cx),
+            PaneEvent::Forward => self.go_forward(&Forward, window, cx),
+            PaneEvent::Quit => self.quit(window, cx),
         }
     }
 
@@ -417,6 +432,15 @@ impl Workspace {
         }
     }
 
+    fn toggle_vim(&mut self, _: &ToggleVim, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.pane.read(cx).has_vim();
+        self.pane.update(cx, |pane, cx| pane.set_vim(on, cx));
+        if let Err(error) = self.settings.set_vim(on) {
+            notice(format!("Could not remember this: {error}"), window, cx);
+        }
+        cx.set_menus(menus(on));
+    }
+
     /// Saves and quits. If the text cannot be saved, asks first.
     fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pane.update(cx, |pane, cx| pane.save(cx)) {
@@ -445,6 +469,7 @@ impl Render for Workspace {
             .key_context("Neon")
             .on_action(cx.listener(Self::ask_note_name))
             .on_action(cx.listener(Self::switch_side))
+            .on_action(cx.listener(Self::toggle_vim))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
@@ -511,6 +536,7 @@ fn tidy(name: &str) -> Option<String> {
 /// Opens the vault in a window and runs until the user quits.
 pub fn run(folder: &Path) -> neon_vault::Result<()> {
     let library = Library::open(folder)?;
+    let settings = Settings::load();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
@@ -523,7 +549,7 @@ pub fn run(folder: &Path) -> neon_vault::Result<()> {
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-w", Quit, None),
             ]);
-            cx.set_menus(menus());
+            cx.set_menus(menus(settings.vim()));
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -537,20 +563,27 @@ pub fn run(folder: &Path) -> neon_vault::Result<()> {
                 }),
                 ..WindowOptions::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| open(library, window, cx))
-                .detach_and_log_err(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                open(library, settings, window, cx)
+            })
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
     Ok(())
 }
 
-fn open(library: Library, window: &mut Window, cx: &mut App) -> Entity<Workspace> {
+fn open(
+    library: Library,
+    settings: Settings,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Workspace> {
     Theme::sync_system_appearance(Some(window), cx);
     window
         .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
         .detach();
     let workspace = cx.new(|cx| {
-        let mut workspace = Workspace::new(library, window, cx);
+        let mut workspace = Workspace::new(library, settings, window, cx);
         workspace.start_watching(window, cx);
         workspace
     });
@@ -574,7 +607,7 @@ fn open(library: Library, window: &mut Window, cx: &mut App) -> Entity<Workspace
     workspace
 }
 
-fn menus() -> Vec<Menu> {
+fn menus(vim: bool) -> Vec<Menu> {
     vec![
         Menu::new("Neon").items([MenuItem::action("Quit Neon", Quit)]),
         Menu::new("File").items([
@@ -590,6 +623,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
+        Menu::new("View").items([MenuItem::action("Vim Keys", ToggleVim).checked(vim)]),
         Menu::new("Go").items([
             MenuItem::action("Files or Text", SwitchSide),
             MenuItem::action("Back", Back),
@@ -622,7 +656,10 @@ mod tests {
         FolderPath::new(path).unwrap()
     }
 
+    /// A window with no Vim keys, so that tests can type.
     fn setup(cx: &mut TestAppContext, notes: &[(&str, &str)]) -> Fixture {
+        let mut settings = Settings::default();
+        settings.set_vim(false).unwrap();
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::open(dir.path()).unwrap();
@@ -632,7 +669,7 @@ mod tests {
         let library = Library::open(dir.path()).unwrap();
         let mut made = None;
         let window = cx.add_window(|window, cx| {
-            let workspace = cx.new(|cx| Workspace::new(library, window, cx));
+            let workspace = cx.new(|cx| Workspace::new(library, settings, window, cx));
             made = Some(workspace.clone());
             Root::new(workspace, window, cx)
         });

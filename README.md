@@ -44,6 +44,20 @@ neon --vault ~/Neon
 In the files, arrow keys or `h` `j` `k` `l` move around, ↩ opens, `r` renames, `n`
 makes a note, `⇧N` a folder, and ⌘⌫ moves to the Trash. Drag to move, or right-click.
 
+### Vim keys
+
+The text takes Vim keys. Turn them off with View › Vim Keys; Neon remembers it.
+
+- Motions, counts, operators with text objects, registers, `.`, visual and
+  visual-line mode, `/` `?` `*` and `n`.
+- `i*` and `a*`, and the same with `_`, take the text between Markdown's marks.
+- `gd` follows a link, `ctrl-o` and `ctrl-i` go back and forward, `gj` and `gk` move
+  by lines on screen.
+- `:w`, `:q`, `:wq`, `:12` and `:%s/old/new/g`, where the pattern is plain text.
+- `"+y` and `"+p` use the clipboard; ⌘C and ⌘V work too.
+
+There are no macros, marks, folds or block selection yet.
+
 ## Folders
 
 | Folder | What it holds |
