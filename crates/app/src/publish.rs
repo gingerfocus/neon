@@ -351,7 +351,7 @@ impl Render for PublishBar {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{Read as _, Write as _},
         net::TcpListener,
@@ -364,7 +364,7 @@ mod tests {
     use super::*;
 
     /// A Kamio that gives each request the next reply, and returns what it was asked.
-    fn kamio(replies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
+    pub(crate) fn kamio(replies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let served = thread::spawn(move || {
@@ -440,7 +440,7 @@ mod tests {
         cx.run_until_parked();
     }
 
-    const PAGE: &str =
+    pub(crate) const PAGE: &str =
         "201 Created\n\n{\"filename\":\"abc.html\",\"url\":\"https://kamio.ink/blob/abc.html\"}";
 
     const NEXT_PAGE: &str =

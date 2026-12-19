@@ -28,6 +28,7 @@ use notify::RecommendedWatcher;
 use crate::{
     library::{Contents, Library},
     pane::{Pane, PaneEvent, Save},
+    publications::{Action, Publications},
     settings::Settings,
     sidebar::{Item, Sidebar, SidebarEvent},
     viewer::{CloseWindow, Viewer},
@@ -49,6 +50,8 @@ pub struct Workspace {
     library: Entity<Library>,
     sidebar: Entity<Sidebar>,
     pane: Entity<Pane>,
+    publications: Entity<Publications>,
+    publishing: bool,
     settings: Settings,
     back: Vec<NotePath>,
     forward: Vec<NotePath>,
@@ -82,7 +85,17 @@ impl Workspace {
             pane.set_vim(settings.vim(), cx);
             pane
         });
+        let publications = cx.new(|cx| Publications::new(library.read(cx).vault().clone()));
         let subscriptions = vec![
+            cx.subscribe_in(
+                &publications,
+                window,
+                |this: &mut Self, _, event, window, cx| match event {
+                    Action::Open(path) => this.visit(path, window, cx),
+                    Action::Close => this.close_publications(window, cx),
+                    Action::Changed => this.for_viewers(cx, |viewer, _, cx| viewer.refresh_bar(cx)),
+                },
+            ),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.subscribe_in(&pane, window, Self::on_pane),
         ];
@@ -90,6 +103,8 @@ impl Workspace {
             library,
             sidebar,
             pane,
+            publications,
+            publishing: false,
             settings,
             back: Vec::new(),
             forward: Vec::new(),
@@ -162,6 +177,9 @@ impl Workspace {
             }),
             Err(error) => notice(format!("Could not read the vault: {error}"), window, cx),
         }
+        if self.publishing {
+            self.publications.update(cx, |page, cx| page.load_local(cx));
+        }
         self.pane.update(cx, |pane, cx| pane.check_disk(window, cx));
         self.for_viewers(cx, |viewer, _, cx| viewer.check_disk(cx));
         if std::mem::take(&mut self.reveal) {
@@ -183,6 +201,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
+            SidebarEvent::Publications => {
+                self.publishing = true;
+                self.publications
+                    .update(cx, |page, cx| page.refresh(window, cx));
+                cx.notify();
+            }
             SidebarEvent::Open(path) => self.visit(path, window, cx),
             SidebarEvent::CreateNote { folder, name } => match note_named(folder, name) {
                 Some(path) => self.create(&path, window, cx),
@@ -258,9 +282,17 @@ impl Workspace {
         }
     }
 
+    fn close_publications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.publishing = false;
+        self.pane.update(cx, |pane, cx| pane.focus(window, cx));
+        cx.notify();
+    }
+
     fn show(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let shown = self.pane.update(cx, |pane, cx| pane.open(path, window, cx));
         if shown {
+            self.publishing = false;
+            cx.notify();
             window.set_window_title(path.name());
             self.select_open_note(cx);
         }
@@ -354,6 +386,9 @@ impl Workspace {
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.publishing {
+            return self.close_publications(window, cx);
+        }
         let Some(path) = self.back.last().cloned() else {
             return;
         };
@@ -637,7 +672,11 @@ impl Render for Workspace {
                             .size_range(px(180.)..px(480.))
                             .child(self.sidebar.clone()),
                     )
-                    .child(resizable_panel().child(self.pane.clone())),
+                    .child(resizable_panel().child(if self.publishing {
+                        self.publications.clone().into_any_element()
+                    } else {
+                        self.pane.clone().into_any_element()
+                    })),
             )
     }
 }
@@ -928,6 +967,27 @@ mod tests {
         fn read(&self, path: &str) -> String {
             fs::read_to_string(self.dir.path().join(path)).unwrap()
         }
+    }
+
+    #[gpui_kit::test]
+    fn publications_opens_an_inbox_note_without_a_session(cx: &mut TestAppContext) {
+        let fixture = setup(
+            cx,
+            &[
+                ("Inbox/Plan.md", "review"),
+                ("Inbox/Web.html", "<p>Hello</p>"),
+            ],
+        );
+        fixture.act(cx, |window, cx| window.click("publications", cx));
+        fixture.act(cx, |window, cx| {
+            assert!(window.try_find("publish:Inbox/Web.html").is_some());
+            assert!(window.try_find("publish:Inbox/Plan.md").is_none());
+            window.click("open:Inbox/Plan.md", cx);
+        });
+        assert_eq!(fixture.open_note(cx).as_deref(), Some("Inbox/Plan.md"));
+        fixture.act(cx, |window, cx| window.click("publications", cx));
+        fixture.act(cx, |window, cx| window.click("done", cx));
+        assert_eq!(fixture.open_note(cx).as_deref(), Some("Inbox/Plan.md"));
     }
 
     #[gpui_kit::test]

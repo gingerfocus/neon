@@ -24,5 +24,5 @@ pub use inbox::{Format, INBOX, InboxItem, NewAsset, Provenance, page};
 pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution};
 pub use link::{Link, links};
 pub use path::{FolderPath, NotePath};
-pub use published::Address;
+pub use published::{Address, Record as Publication};
 pub use vault::{Entry, Note, Revision, Vault};

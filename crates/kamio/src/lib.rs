@@ -21,7 +21,7 @@ pub const ACCOUNT_PAGE: &str = "https://kamio.ink/account";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUICK_TIMEOUT: Duration = Duration::from_secs(30);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(300);
-/// The most of a reply that is read. Nothing the server sends needs more.
+/// Limit for single-page replies.
 const REPLY_LIMIT: u64 = 64 * 1024;
 /// How much of an unexplained error body is shown.
 const MESSAGE_CHARS: usize = 200;
@@ -139,6 +139,34 @@ impl Client {
         self.published(&reply)
     }
 
+    /// All static uploads belonging to this session, newest first.
+    pub fn list(&self) -> Result<Vec<Published>> {
+        let session = self.signed_in_session()?;
+        let response = agent(QUICK_TIMEOUT)
+            .get(self.url("/api/v1/priv/blobs"))
+            .header("Cookie", cookie_header(&session))
+            .call()
+            .map_err(offline)?;
+        let reply = Reply::limited(response, 16 * 1024 * 1024)?;
+        if !reply.is_success() {
+            return Err(failure(&reply, &[session.0.as_str()]));
+        }
+        let fail = || not_understood(reply.status);
+        let rows: Vec<Value> = serde_json::from_slice(&reply.body).map_err(|_| fail())?;
+        rows.iter()
+            .map(|row| {
+                let name = row["filename"]
+                    .as_str()
+                    .filter(|name| valid_filename(name))
+                    .ok_or_else(fail)?;
+                Ok(Published {
+                    filename: name.to_owned(),
+                    url: self.url(&format!("/blob/{name}")),
+                })
+            })
+            .collect()
+    }
+
     /// Takes a page down again.
     pub fn remove(&self, page: &Published) -> Result<()> {
         if !valid_filename(&page.filename) {
@@ -224,7 +252,7 @@ impl Client {
         let filename = value
             .get("filename")
             .and_then(Value::as_str)
-            .filter(|name| valid_filename(name))
+            .filter(|name| name.ends_with(".html") && valid_filename(name))
             .ok_or_else(fail)?;
         let url = value
             .get("url")
@@ -272,7 +300,11 @@ struct Reply {
 }
 
 impl Reply {
-    fn read(mut response: Response<Body>) -> Result<Self> {
+    fn read(response: Response<Body>) -> Result<Self> {
+        Self::limited(response, REPLY_LIMIT)
+    }
+
+    fn limited(mut response: Response<Body>, limit: u64) -> Result<Self> {
         let status = response.status().as_u16();
         let cookies = response
             .headers()
@@ -285,7 +317,7 @@ impl Reply {
         response
             .body_mut()
             .as_reader()
-            .take(REPLY_LIMIT)
+            .take(limit)
             .read_to_end(&mut body)
             .map_err(|e| Error::Offline(e.to_string()))?;
         Ok(Self {
@@ -384,12 +416,16 @@ fn cookie_header(session: &Token) -> String {
     format!("auth_token={}", session.0)
 }
 
-/// Names the page as the server makes them: letters, digits, `-` and `_`, then `.html`.
+/// Only a single path segment with a simple extension.
 fn valid_filename(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".html") else {
+    let Some((stem, ext)) = name.split_once('.') else {
         return false;
     };
-    !stem.is_empty()
+    (1..=10).contains(&ext.len())
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && !stem.is_empty()
         && stem
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
@@ -825,6 +861,29 @@ mod tests {
                 "{body} gave {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn lists_and_removes_non_html_blobs() {
+        let dir = tempdir().unwrap();
+        let (url, handle) = serve(vec![
+            reply(
+                "200 OK",
+                "",
+                r#"[{"filename":"abc.svg"},{"filename":"def.html"}]"#,
+            ),
+            reply("204 No Content", "", ""),
+        ]);
+        file_with_session(&dir, &url, "test-session");
+        let client = client_for(&url, &dir);
+        let blobs = client.list().unwrap();
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(blobs[0].url, format!("{url}/blob/abc.svg"));
+        client.remove(&blobs[0]).unwrap();
+        let requests = handle.join().unwrap();
+        assert!(requests[0].starts_with("GET /api/v1/priv/blobs "));
+        assert!(requests[0].contains("test-session"));
+        assert!(requests[1].starts_with("DELETE /api/v1/priv/blobs/abc.svg "));
     }
 
     #[test]
