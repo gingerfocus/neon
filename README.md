@@ -22,11 +22,23 @@ Rust; the old editor is kept at the `v0.1.2` tag.
 
 ## Install
 
-You need a recent stable Rust. Neon is developed on macOS; Linux should build but
-is not tested yet.
+You need a recent stable Rust. On a Mac, this builds an app and a disk image to
+install it from; it needs Apple's Command Line Tools, not Xcode:
 
 ```sh
 git clone https://github.com/gingerfocus/neon.git && cd neon
+packaging/mac.sh
+open target/mac/Neon-*.dmg      # drag Neon to Applications
+```
+
+Neon opens `~/Neon`. File › Open Vault… (⌘O) opens another folder and remembers it;
+Neon makes an `Inbox` folder there if it has none. The app is not signed with a
+Developer ID, so build it on the Mac that will run it: macOS blocks a downloaded
+copy.
+
+Anywhere else, or for the commands alone (Linux should build but is not tested yet):
+
+```sh
 cargo install --path crates/app      # neon, the window
 cargo install --path crates/mcp      # neon-mcp, for agents
 neon --vault ~/Neon
@@ -73,6 +85,9 @@ which notes it was based on.
 ```sh
 claude mcp add neon -- neon-mcp --vault ~/Neon
 ```
+
+The Mac app has `neon-mcp` inside it. With no note open, the window shows the
+command with the right paths and a button to copy it.
 
 Any MCP client that starts a local server over stdio works the same way. Without
 `--vault`, the folder is `$NEON_VAULT`, or `~/Neon`.

@@ -8,8 +8,9 @@ use std::{
 
 use futures_util::StreamExt as _;
 use gpui_kit::{
-    App, Bounds, Context, Entity, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, Render,
-    SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    App, Bounds, Context, Entity, KeyBinding, Menu, MenuItem, OsAction, PathPromptOptions,
+    PromptLevel, Render, SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
     component::{
         Theme, WindowExt as _,
         input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
@@ -31,7 +32,12 @@ use crate::{
     watch::watch,
 };
 
-gpui_kit::actions!(neon, [NewNote, SwitchSide, ToggleVim, Back, Forward, Quit]);
+gpui_kit::actions!(
+    neon,
+    [
+        NewNote, OpenVault, SwitchSide, ToggleVim, Back, Forward, Hide, HideOthers, Minimize, Quit
+    ]
+);
 
 /// Changes arrive in bursts; wait this long after the first before reading.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -432,6 +438,49 @@ impl Workspace {
         }
     }
 
+    /// Asks for a folder and shows it in a new window in place of this one.
+    fn choose_vault(&mut self, _: &OpenVault, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(folders))) = chosen.await else {
+                return;
+            };
+            let Some(folder) = folders.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.open_vault(&folder, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn open_vault(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pane.update(cx, |pane, cx| pane.save(cx)) {
+            return notice(
+                "Save or discard this note's edits first.".into(),
+                window,
+                cx,
+            );
+        }
+        let library = match Library::open(folder) {
+            Ok(library) => library,
+            Err(error) => return notice(format!("Could not open it: {error}"), window, cx),
+        };
+        if let Err(error) = self.settings.set_vault(library.vault().root()) {
+            notice(format!("Could not remember this: {error}"), window, cx);
+        }
+        let settings = self.settings.clone();
+        window.defer(cx, |window, cx| {
+            show(library, settings, cx);
+            window.remove_window();
+        });
+    }
+
     fn toggle_vim(&mut self, _: &ToggleVim, window: &mut Window, cx: &mut Context<Self>) {
         let on = !self.pane.read(cx).has_vim();
         self.pane.update(cx, |pane, cx| pane.set_vim(on, cx));
@@ -468,6 +517,10 @@ impl Render for Workspace {
             .size_full()
             .key_context("Neon")
             .on_action(cx.listener(Self::ask_note_name))
+            .on_action(cx.listener(Self::choose_vault))
+            .on_action(|_: &Hide, _, cx| cx.hide())
+            .on_action(|_: &HideOthers, _, cx| cx.hide_other_apps())
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(cx.listener(Self::switch_side))
             .on_action(cx.listener(Self::toggle_vim))
             .on_action(cx.listener(Self::go_back))
@@ -534,15 +587,18 @@ fn tidy(name: &str) -> Option<String> {
 }
 
 /// Opens the vault in a window and runs until the user quits.
-pub fn run(folder: &Path) -> neon_vault::Result<()> {
+pub fn run(folder: &Path, settings: Settings) -> neon_vault::Result<()> {
     let library = Library::open(folder)?;
-    let settings = Settings::load();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-n", NewNote, None),
+                KeyBinding::new("cmd-o", OpenVault, None),
+                KeyBinding::new("cmd-h", Hide, None),
+                KeyBinding::new("alt-cmd-h", HideOthers, None),
+                KeyBinding::new("cmd-m", Minimize, None),
                 KeyBinding::new("cmd-shift-e", SwitchSide, None),
                 KeyBinding::new("ctrl-cmd-left", Back, None),
                 KeyBinding::new("ctrl-cmd-right", Forward, None),
@@ -550,26 +606,31 @@ pub fn run(folder: &Path) -> neon_vault::Result<()> {
                 KeyBinding::new("cmd-w", Quit, None),
             ]);
             cx.set_menus(menus(settings.vim()));
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1120.), px(760.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(560.), px(360.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Neon".into()),
-                    ..TitlebarOptions::default()
-                }),
-                ..WindowOptions::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                open(library, settings, window, cx)
-            })
-            .detach_and_log_err(cx);
+            show(library, settings, cx);
             cx.activate(true);
         });
     Ok(())
+}
+
+/// Opens a window on a vault.
+fn show(library: Library, settings: Settings, cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1120.), px(760.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(560.), px(360.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Neon".into()),
+            ..TitlebarOptions::default()
+        }),
+        ..WindowOptions::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        open(library, settings, window, cx)
+    })
+    .detach_and_log_err(cx);
 }
 
 fn open(
@@ -584,7 +645,10 @@ fn open(
         .detach();
     let workspace = cx.new(|cx| {
         let mut workspace = Workspace::new(library, settings, window, cx);
-        workspace.start_watching(window, cx);
+        // Its thread reports at any time, which the test scheduler refuses.
+        if !cfg!(test) {
+            workspace.start_watching(window, cx);
+        }
         workspace
     });
     let closing = workspace.downgrade();
@@ -609,9 +673,16 @@ fn open(
 
 fn menus(vim: bool) -> Vec<Menu> {
     vec![
-        Menu::new("Neon").items([MenuItem::action("Quit Neon", Quit)]),
+        Menu::new("Neon").items([
+            MenuItem::action("Hide Neon", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::separator(),
+            MenuItem::action("Quit Neon", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("New Note", NewNote),
+            MenuItem::action("Open Vault…", OpenVault),
+            MenuItem::separator(),
             MenuItem::action("Save", Save),
         ]),
         Menu::new("Edit").items([
@@ -629,6 +700,7 @@ fn menus(vim: bool) -> Vec<Menu> {
             MenuItem::action("Back", Back),
             MenuItem::action("Forward", Forward),
         ]),
+        Menu::new("Window").items([MenuItem::action("Minimize", Minimize)]),
     ]
 }
 
@@ -893,6 +965,28 @@ mod tests {
             assert!(workspace.pane.update(cx, |pane, cx| pane.save(cx)));
         });
         assert_eq!(fixture.read("H/G/A.md"), "Mine a");
+    }
+
+    #[gpui_kit::test]
+    fn another_vault_opens_in_place_of_this_one(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("A.md", "a")]);
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.visit(&note("A.md"), window, cx);
+        });
+        fixture.act(cx, |window, cx| window.input("Mine ", cx));
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("Other.md"), "o").unwrap();
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.open_vault(other.path(), window, cx);
+        });
+        assert_eq!(fixture.read("A.md"), "Mine a");
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1);
+        cx.update_window(windows[0], |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("note:Other.md").is_some());
+        })
+        .unwrap();
     }
 
     #[test]

@@ -20,4 +20,4 @@ pub use inbox::{INBOX, InboxItem, NewAsset, Provenance};
 pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution};
 pub use link::{Link, links};
 pub use path::{FolderPath, NotePath};
-pub use vault::{Entry, Note, Revision, Vault, default_folder};
+pub use vault::{Entry, Note, Revision, Vault, default_folder, folder_from_environment};
