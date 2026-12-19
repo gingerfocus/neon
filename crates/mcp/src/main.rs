@@ -9,16 +9,15 @@ mod tools;
 use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
-    path::PathBuf,
     process::ExitCode,
 };
 
 use neon_vault::Vault;
 
-const USAGE: &str = "usage: neon-mcp [--vault <folder>]";
+const USAGE: &str = "usage: neon-mcp\n\nServes the vault chosen in Neon to an agent over stdio.";
 
 enum Mode {
-    Serve(Option<PathBuf>),
+    Serve,
     Help,
     Version,
 }
@@ -33,7 +32,7 @@ fn main() -> ExitCode {
             let _ = writeln!(io::stdout(), "neon-mcp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(Mode::Serve(folder)) => serve(folder),
+        Ok(Mode::Serve) => serve(),
         Err(message) => {
             eprintln!("neon-mcp: {message}\n{USAGE}");
             ExitCode::from(2)
@@ -41,36 +40,34 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Mode, String> {
-    let mut args = args;
-    let mut folder = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("-h" | "--help") => return Ok(Mode::Help),
-            Some("-V" | "--version") => return Ok(Mode::Version),
-            Some("--vault") => {
-                let value = args.next().ok_or("--vault needs a folder")?;
-                folder = Some(PathBuf::from(value));
-            }
-            _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
-        }
+fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Mode, String> {
+    let Some(arg) = args.next() else {
+        return Ok(Mode::Serve);
+    };
+    match arg.to_str() {
+        Some("-h" | "--help") => Ok(Mode::Help),
+        Some("-V" | "--version") => Ok(Mode::Version),
+        Some("--vault") => Err("--vault is gone; the vault is the one chosen in Neon".into()),
+        _ => Err(format!("unknown argument {}", arg.to_string_lossy())),
     }
-    Ok(Mode::Serve(folder))
 }
 
-fn serve(folder: Option<PathBuf>) -> ExitCode {
-    let Some(folder) = folder.or_else(neon_vault::default_folder) else {
-        eprintln!("neon-mcp: no vault: pass --vault, set NEON_VAULT, or set HOME");
-        return ExitCode::from(1);
-    };
-    let vault = match Vault::open(&folder) {
-        Ok(vault) => vault,
-        Err(error) => {
-            eprintln!("neon-mcp: {}: {error}", folder.display());
-            return ExitCode::from(1);
-        }
-    };
-    match run(&vault) {
+/// The vault chosen in the app. A folder that is gone is not made again, since it
+/// may be on a disk that is not there now.
+fn chosen() -> Result<Vault, String> {
+    let folder = neon_vault::chosen_vault()
+        .ok_or("No vault is chosen yet. Ask the user to open Neon and choose a folder.")?;
+    if !folder.is_dir() {
+        return Err(format!(
+            "The vault {} is not there now. Ask the user to open Neon and choose a folder.",
+            folder.display()
+        ));
+    }
+    Vault::open(&folder).map_err(|error| error.to_string())
+}
+
+fn serve() -> ExitCode {
+    match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("neon-mcp: {error}");
@@ -81,7 +78,7 @@ fn serve(folder: Option<PathBuf>) -> ExitCode {
 
 /// Answers each line of stdin until its end. Bytes, not text, are read, so a
 /// line that is not UTF-8 gets a parse error like any other bad line.
-fn run(vault: &Vault) -> io::Result<()> {
+fn run() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
@@ -90,7 +87,7 @@ fn run(vault: &Vault) -> io::Result<()> {
         if input.read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
-        if let Some(reply) = rpc::handle(vault, &line) {
+        if let Some(reply) = rpc::handle(&chosen, &line) {
             writeln!(output, "{reply}")?;
             output.flush()?;
         }

@@ -32,17 +32,17 @@ open target/mac/Neon-*.dmg      # drag Neon to Applications
 ```
 
 The first start asks which folder holds your notes, and Neon opens that one from then
-on. File › Open Vault… (⌘O) changes it. Neon makes an `Inbox` folder there if it has
-none. The app is not signed with a
-Developer ID, so build it on the Mac that will run it: macOS blocks a downloaded
-copy.
+on. Agents get the same one. File › Open Vault… (⌘O) changes it for both, as does
+`neon --vault <folder>`. Neon makes an `Inbox` folder there if it has none. The app is
+not signed with a Developer ID, so build it on the Mac that will run it: macOS blocks
+a downloaded copy.
 
 Anywhere else, or for the commands alone (Linux should build but is not tested yet):
 
 ```sh
 cargo install --path crates/app      # neon, the window
 cargo install --path crates/mcp      # neon-mcp, for agents
-neon --vault ~/Neon
+neon
 ```
 
 | Key | What it does |
@@ -84,14 +84,14 @@ which notes it was based on.
 ## Connect an agent
 
 ```sh
-claude mcp add neon -- neon-mcp --vault ~/Neon
+claude mcp add neon -- neon-mcp
 ```
 
 The Mac app has `neon-mcp` inside it. With no note open, the window shows the
-command with the right paths and a button to copy it.
+command with the right path and a button to copy it.
 
-Any MCP client that starts a local server over stdio works the same way. Without
-`--vault`, the folder is `$NEON_VAULT`, or `~/Neon`.
+Any MCP client that starts a local server over stdio works the same way. The
+server uses the vault you chose in Neon, and follows when you open another.
 
 | Tool | What it does |
 |---|---|

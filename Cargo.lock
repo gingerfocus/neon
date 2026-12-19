@@ -4527,6 +4527,7 @@ name = "neon-vault"
 version = "0.2.1"
 dependencies = [
  "jiff 0.2.46",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
 ]

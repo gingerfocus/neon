@@ -588,8 +588,11 @@ fn tidy(name: &str) -> Option<String> {
 }
 
 /// Opens the vault in a window, or asks for one if there is none, and runs until the user quits.
-pub fn run(folder: Option<&Path>, settings: Settings) -> neon_vault::Result<()> {
-    let library = folder.map(Library::open).transpose()?;
+pub fn run(settings: Settings) -> neon_vault::Result<()> {
+    let library = settings
+        .vault()
+        .map(|folder| Library::open(&folder))
+        .transpose()?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
@@ -637,7 +640,8 @@ fn ask_for_vault(settings: Settings, cx: &mut App) {
             cx.quit();
             true
         });
-        cx.new(|_| Welcome::new(settings, neon_vault::default_folder()))
+        let home = std::env::home_dir();
+        cx.new(|_| Welcome::new(settings, home.map(|home| home.join("Neon"))))
     })
     .detach_and_log_err(cx);
 }

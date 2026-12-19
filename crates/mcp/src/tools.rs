@@ -168,6 +168,11 @@ pub fn call(vault: &Vault, name: &str, arguments: &Arguments) -> Option<Value> {
     Some(json!({"content": content, "isError": is_error}))
 }
 
+/// The result of a call that could not run.
+pub fn failed(message: &str) -> Value {
+    json!({"content": [{"type": "text", "text": message}], "isError": true})
+}
+
 /// The arguments of one call, checked against what the tool takes.
 struct Args<'a>(&'a Arguments);
 

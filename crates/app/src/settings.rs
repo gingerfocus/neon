@@ -8,8 +8,6 @@ use std::{
 
 use serde_json::{Map, Value};
 
-const FILE: &str = "settings.json";
-
 /// The settings, read once at launch and written on each change. Keys that this
 /// version does not know are kept.
 #[derive(Clone, Debug, Default)]
@@ -22,11 +20,10 @@ pub struct Settings {
 impl Settings {
     /// Reads the user's settings. A missing or damaged file gives the defaults.
     pub fn load() -> Self {
-        folder().map_or_else(Self::default, |folder| Self::read(&folder))
+        neon_vault::settings_file().map_or_else(Self::default, Self::read)
     }
 
-    fn read(folder: &Path) -> Self {
-        let file = folder.join(FILE);
+    fn read(file: PathBuf) -> Self {
         let values = fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -83,34 +80,23 @@ impl Settings {
     }
 }
 
-/// Where this system keeps an app's settings.
-fn folder() -> Option<PathBuf> {
-    let home = std::env::home_dir()?;
-    if cfg!(target_os = "macos") {
-        return Some(home.join("Library/Application Support/Neon"));
-    }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|folder| folder.is_absolute())
-        .unwrap_or_else(|| home.join(".config"));
-    Some(config.join("neon"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FILE: &str = "settings.json";
 
     #[test]
     fn a_change_is_there_at_the_next_launch_and_unknown_keys_stay() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("Neon");
-        let mut settings = Settings::read(&folder);
+        let mut settings = Settings::read(folder.join(FILE));
         assert!(settings.vim());
         settings.set_vim(false).unwrap();
-        assert!(!Settings::read(&folder).vim());
+        assert!(!Settings::read(folder.join(FILE)).vim());
 
         fs::write(folder.join(FILE), r#"{"later": 1}"#).unwrap();
-        Settings::read(&folder).set_vim(true).unwrap();
+        Settings::read(folder.join(FILE)).set_vim(true).unwrap();
         let text = fs::read_to_string(folder.join(FILE)).unwrap();
         assert!(text.contains("later") && text.contains("vim"), "{text}");
     }
@@ -120,12 +106,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("Notes");
         fs::create_dir(&vault).unwrap();
-        let mut settings = Settings::read(dir.path());
+        let mut settings = Settings::read(dir.path().join(FILE));
         assert_eq!(settings.vault(), None);
         settings.set_vault(&vault).unwrap();
-        assert_eq!(Settings::read(dir.path()).vault(), Some(vault.clone()));
+        assert_eq!(
+            Settings::read(dir.path().join(FILE)).vault(),
+            Some(vault.clone())
+        );
         fs::remove_dir(&vault).unwrap();
-        let settings = Settings::read(dir.path());
+        let settings = Settings::read(dir.path().join(FILE));
         assert_eq!(settings.vault(), None);
         assert_eq!(settings.missing_vault(), Some(vault));
     }
@@ -134,6 +123,6 @@ mod tests {
     fn a_damaged_file_gives_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(FILE), "{").unwrap();
-        assert!(Settings::read(dir.path()).vim());
+        assert!(Settings::read(dir.path().join(FILE)).vim());
     }
 }

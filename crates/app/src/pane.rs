@@ -732,16 +732,14 @@ fn heading_offset(text: &str, heading: &str) -> Option<usize> {
     None
 }
 
-/// The shell command that connects an agent to this vault. `app` is the running
-/// program: the Mac app brings its own `neon-mcp`, which is not on the `PATH`.
-fn mcp_command(app: Option<&Path>, root: &str) -> String {
+/// The shell command that connects an agent. It names no vault, since the server
+/// uses the one chosen in the app. `app` is the running program: the Mac app
+/// brings its own `neon-mcp`, which is not on the `PATH`.
+fn mcp_command(app: Option<&Path>) -> String {
     let server = app
         .and_then(bundled_server)
         .map_or_else(|| "neon-mcp".to_owned(), |path| shell_quote(&path));
-    format!(
-        "claude mcp add neon -- {server} --vault {}",
-        shell_quote(root)
-    )
+    format!("claude mcp add neon -- {server}")
 }
 
 fn bundled_server(app: &Path) -> Option<String> {
@@ -916,14 +914,7 @@ impl Pane {
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let root = self
-            .library
-            .read(cx)
-            .vault()
-            .root()
-            .to_string_lossy()
-            .into_owned();
-        let command = mcp_command(std::env::current_exe().ok().as_deref(), &root);
+        let command = mcp_command(std::env::current_exe().ok().as_deref());
         let (muted, foreground, mono) = {
             let theme = cx.theme();
             (
@@ -950,7 +941,7 @@ impl Pane {
                 div()
                     .mt_6()
                     .text_size(px(12.))
-                    .child("To let an agent use this vault:"),
+                    .child("To let an agent use your vault:"),
             )
             .child(
                 div()
@@ -1602,10 +1593,11 @@ mod tests {
     }
 
     #[test]
-    fn the_command_quotes_the_vault_path_for_the_shell() {
+    fn the_command_names_the_server_that_came_with_the_app() {
+        assert_eq!(mcp_command(None), "claude mcp add neon -- neon-mcp");
         assert_eq!(
-            mcp_command(None, "/Users/me/Notes"),
-            "claude mcp add neon -- neon-mcp --vault '/Users/me/Notes'"
+            mcp_command(Some(Path::new("/My Apps/Neon.app/Contents/MacOS/neon"))),
+            "claude mcp add neon -- '/My Apps/Neon.app/Contents/MacOS/neon-mcp'"
         );
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         let server = |app: &str| bundled_server(Path::new(app));
