@@ -102,11 +102,11 @@ impl Vault {
             let notes = self
                 .list()?
                 .into_iter()
-                .filter(|entry| from.holds(entry.path.as_str()))
-                .map(|entry| -> Result<(NotePath, NotePath)> {
-                    let rest = &entry.path.as_str()[from.as_str().len()..];
+                .filter(|path| from.holds(path.as_str()))
+                .map(|path| -> Result<(NotePath, NotePath)> {
+                    let rest = &path.as_str()[from.as_str().len()..];
                     let new = NotePath::new(format!("{to}{rest}"))?;
-                    Ok((entry.path, new))
+                    Ok((path, new))
                 })
                 .collect::<Result<Vec<_>>>()?;
             if !parent_exists {
@@ -142,8 +142,7 @@ impl Vault {
     /// Every note's path now, for resolving links after a move. `None` if the
     /// vault cannot be listed, so the caller reports the notes instead.
     fn names_after(&self) -> Option<Names> {
-        let paths = self.list().ok()?.into_iter().map(|entry| entry.path);
-        Some(Names::new(paths.collect()))
+        Some(Names::new(self.list().ok()?))
     }
 
     /// Rewrites the links that a move broke. `before` was read before the move
@@ -201,7 +200,7 @@ fn link_edits(
 ) -> (Vec<(Range<usize>, String)>, bool) {
     let mut edits = Vec::new();
     let mut complete = true;
-    for link in note_links(note) {
+    for link in note_links(&note.path, &note.text) {
         if link.target.is_empty() {
             continue;
         }
@@ -314,8 +313,8 @@ mod tests {
         vault
             .list()
             .expect("list")
-            .into_iter()
-            .map(|entry| entry.path.to_string())
+            .iter()
+            .map(ToString::to_string)
             .collect()
     }
 

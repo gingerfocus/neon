@@ -9,6 +9,7 @@ pub mod publish;
 pub mod release;
 pub mod release_bar;
 pub mod settings;
+pub mod settings_page;
 pub mod sidebar;
 pub mod skill_links;
 pub mod skills;

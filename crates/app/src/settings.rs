@@ -18,6 +18,16 @@ pub struct Settings {
     values: Map<String, Value>,
 }
 
+/// Which of Neon's two themes is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Appearance {
+    /// The one that fits the computer's own appearance.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 impl Settings {
     /// Reads the user's settings. A missing or damaged file gives the defaults.
     pub fn load() -> Self {
@@ -45,6 +55,23 @@ impl Settings {
 
     pub fn set_vim(&mut self, on: bool) -> io::Result<()> {
         self.set("vim", Value::Bool(on))
+    }
+
+    pub fn appearance(&self) -> Appearance {
+        match self.values.get("appearance").and_then(Value::as_str) {
+            Some("light") => Appearance::Light,
+            Some("dark") => Appearance::Dark,
+            _ => Appearance::System,
+        }
+    }
+
+    pub fn set_appearance(&mut self, appearance: Appearance) -> io::Result<()> {
+        let name = match appearance {
+            Appearance::System => "system",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+        };
+        self.set("appearance", name.into())
     }
 
     /// Whether Neon looks for a newer version by itself. On until turned off.
@@ -140,6 +167,20 @@ mod tests {
         Settings::read(folder.join(FILE)).set_vim(true).unwrap();
         let text = fs::read_to_string(folder.join(FILE)).unwrap();
         assert!(text.contains("later") && text.contains("vim"), "{text}");
+    }
+
+    #[test]
+    fn the_appearance_is_remembered_and_follows_the_system_at_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let mut settings = Settings::read(file.clone());
+        assert_eq!(settings.appearance(), Appearance::System);
+        for choice in [Appearance::Dark, Appearance::Light, Appearance::System] {
+            settings.set_appearance(choice).unwrap();
+            assert_eq!(Settings::read(file.clone()).appearance(), choice);
+        }
+        fs::write(&file, r#"{"appearance": "sepia"}"#).unwrap();
+        assert_eq!(Settings::read(file).appearance(), Appearance::System);
     }
 
     #[test]

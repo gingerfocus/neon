@@ -1,6 +1,9 @@
 //! The small part of YAML that Neon reads from a note's front matter.
 
-use std::fmt::Write as _;
+use std::{
+    fmt::Write as _,
+    io::{self, BufRead},
+};
 
 /// Splits a note into its front matter block and its body.
 ///
@@ -25,6 +28,8 @@ pub(crate) fn split(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
+/// The lines that open and close front matter.
+pub(crate) const FRONT: (&str, &str) = ("---", "---");
 /// The lines that open and close a comment in HTML.
 pub(crate) const HTML: (&str, &str) = ("<!--", "-->");
 /// The lines that open and close a comment in Typst.
@@ -50,6 +55,26 @@ pub(crate) fn split_comment<'a>(
         }
     }
     (None, text)
+}
+
+/// The start of a document, through the line that closes the block at its top, or
+/// only its first line when that opens none. Splitting it finds the same block as
+/// splitting the whole document, but a long body is never read.
+pub(crate) fn head(mut from: impl BufRead, (open, close): (&str, &str)) -> io::Result<Vec<u8>> {
+    let is = |line: &[u8], marker: &str| {
+        std::str::from_utf8(line).is_ok_and(|line| is_marker(line, marker))
+    };
+    let mut head = Vec::new();
+    from.read_until(b'\n', &mut head)?;
+    if !is(&head, open) {
+        return Ok(head);
+    }
+    loop {
+        let start = head.len();
+        if from.read_until(b'\n', &mut head)? == 0 || is(&head[start..], close) {
+            return Ok(head);
+        }
+    }
 }
 
 /// The value of a top-level `key: value`, unquoted.

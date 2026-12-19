@@ -12,7 +12,7 @@ use gpui_kit::{
     PathPromptOptions, PromptLevel, Render, SharedString, Subscription, Task, TitlebarOptions,
     WeakEntity, Window, WindowBounds, WindowOptions,
     component::{
-        Theme, WindowExt as _,
+        WindowExt as _,
         input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
         notification::Notification,
         resizable::{h_resizable, resizable_panel},
@@ -27,9 +27,11 @@ use notify::RecommendedWatcher;
 
 use crate::{
     library::{Contents, Library},
+    look,
     pane::{Pane, PaneEvent, Save},
     publications::{Action, Publications},
     settings::Settings,
+    settings_page::{self, SettingsPage},
     sidebar::{Item, Sidebar, SidebarEvent},
     skills::{self, SkillsPage},
     viewer::{CloseWindow, Viewer},
@@ -46,6 +48,7 @@ gpui_kit::actions!(
     [
         NewNote,
         OpenVault,
+        OpenSettings,
         SwitchSide,
         ToggleVim,
         CheckForUpdates,
@@ -68,6 +71,7 @@ enum Page {
     Note,
     Publications,
     Skills,
+    Settings,
 }
 
 pub struct Workspace {
@@ -76,6 +80,7 @@ pub struct Workspace {
     pane: Entity<Pane>,
     publications: Entity<Publications>,
     skills: Entity<SkillsPage>,
+    settings_page: Entity<SettingsPage>,
     page: Page,
     settings: Settings,
     back: Vec<NotePath>,
@@ -122,7 +127,9 @@ impl Workspace {
         };
         let skills =
             cx.new(|cx| SkillsPage::new(settings.skills(), home, library.read(cx).vault().root()));
+        let settings_page = cx.new(|_| SettingsPage::new(settings.appearance()));
         let subscriptions = vec![
+            cx.subscribe_in(&settings_page, window, Self::on_settings),
             cx.subscribe_in(&skills, window, Self::on_skills),
             cx.observe_window_activation(window, |this, window, cx| {
                 // A skill may have changed in another program.
@@ -149,6 +156,7 @@ impl Workspace {
             pane,
             publications,
             skills,
+            settings_page,
             page: Page::Note,
             settings,
             back: Vec::new(),
@@ -273,7 +281,7 @@ impl Workspace {
             Err(error) => notice(format!("Could not read the vault: {error}"), window, cx),
         }
         match self.page {
-            Page::Note => {}
+            Page::Note | Page::Settings => {}
             Page::Publications => self.publications.update(cx, |page, cx| page.load_local(cx)),
             Page::Skills => self.skills.update(cx, |page, cx| page.refresh(cx)),
         }
@@ -309,6 +317,7 @@ impl Workspace {
                 self.skills.update(cx, |page, cx| page.refresh(cx));
                 cx.notify();
             }
+            SidebarEvent::Settings => self.open_settings(&OpenSettings, window, cx),
             SidebarEvent::Open(path) => self.visit(path, window, cx),
             SidebarEvent::CreateNote { folder, name } => match note_named(folder, name) {
                 Some(path) => self.create(&path, window, cx),
@@ -403,6 +412,29 @@ impl Workspace {
         }
     }
 
+    fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Settings;
+        self.settings_page.update(cx, |page, cx| page.refresh(cx));
+        cx.notify();
+    }
+
+    fn on_settings(
+        &mut self,
+        _: &Entity<SettingsPage>,
+        event: &settings_page::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            settings_page::Action::Appearance(appearance) => {
+                if let Err(error) = self.settings.set_appearance(*appearance) {
+                    notice(format!("Could not remember this: {error}"), window, cx);
+                }
+            }
+            settings_page::Action::Close => self.close_page(window, cx),
+        }
+    }
+
     /// The note that a file is, if the vault has it.
     fn in_vault(&self, file: &Path, cx: &App) -> Option<NotePath> {
         let root = self.library.read(cx).vault().root().canonicalize().ok()?;
@@ -478,7 +510,7 @@ impl Workspace {
         };
         let path = path.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+            look::sync(window, cx);
             cx.new(|cx| Viewer::new(vault, path, main, kamio, window, cx))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -614,10 +646,7 @@ impl Workspace {
             return self.delete(item, window, cx);
         };
         let notes = self.library.read(cx).notes();
-        let count = notes
-            .iter()
-            .filter(|note| folder.holds(note.path.as_str()))
-            .count();
+        let count = notes.filter(|note| folder.holds(note.as_str())).count();
         if count == 0 {
             return self.delete(item, window, cx);
         }
@@ -787,6 +816,7 @@ impl Render for Workspace {
             .key_context("Neon")
             .on_action(cx.listener(Self::ask_note_name))
             .on_action(cx.listener(Self::choose_vault))
+            .on_action(cx.listener(Self::open_settings))
             .on_action(|_: &Hide, _, cx| cx.hide())
             .on_action(|_: &HideOthers, _, cx| cx.hide_other_apps())
             .on_action(|_: &Minimize, window, _| window.minimize_window())
@@ -812,6 +842,7 @@ impl Render for Workspace {
                         Page::Note => self.pane.clone().into_any_element(),
                         Page::Publications => self.publications.clone().into_any_element(),
                         Page::Skills => self.skills.clone().into_any_element(),
+                        Page::Settings => self.settings_page.clone().into_any_element(),
                     })),
             )
     }
@@ -889,6 +920,7 @@ pub fn run(settings: Settings) -> neon_vault::Result<()> {
             cx.bind_keys([
                 KeyBinding::new("cmd-n", NewNote, None),
                 KeyBinding::new("cmd-o", OpenVault, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
                 KeyBinding::new("cmd-h", Hide, None),
                 KeyBinding::new("alt-cmd-h", HideOthers, None),
                 KeyBinding::new("cmd-m", Minimize, None),
@@ -925,7 +957,7 @@ fn ask_for_vault(settings: Settings, cx: &mut App) {
         ..WindowOptions::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
-        Theme::sync_system_appearance(Some(window), cx);
+        look::apply(settings.appearance(), window, cx);
         window.on_window_should_close(cx, |_, cx| {
             cx.quit();
             true
@@ -963,10 +995,8 @@ fn open(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Workspace> {
-    Theme::sync_system_appearance(Some(window), cx);
-    window
-        .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
-        .detach();
+    look::apply(settings.appearance(), window, cx);
+    window.observe_window_appearance(look::sync).detach();
     let workspace = cx.new(|cx| {
         let mut workspace = Workspace::new(library, settings, window, cx);
         // Its thread reports at any time, which the test scheduler refuses.
@@ -1003,6 +1033,8 @@ fn open(
 fn menus(settings: &Settings) -> Vec<Menu> {
     vec![
         Menu::new("Neon").items([
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
             MenuItem::action("Check for Updates…", CheckForUpdates),
             MenuItem::action("Check Every Day", ToggleUpdates).checked(settings.updates()),
             MenuItem::separator(),
@@ -1174,6 +1206,32 @@ mod tests {
         fixture.act(cx, |window, cx| window.click("unlink:weekly-review", cx));
         assert!(!link.is_symlink());
         assert!(folder.join("weekly-review/SKILL.md").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn settings_hold_the_theme_and_the_command_for_agents(cx: &mut TestAppContext) {
+        use crate::settings::Appearance;
+        use gpui_kit::component::{ActiveTheme as _, ThemeMode};
+
+        let fixture = setup(cx, &[("A.md", "one")]);
+        fixture.act(cx, |window, cx| window.click("settings", cx));
+        for (button, chosen, mode) in [
+            ("theme-dark", Appearance::Dark, ThemeMode::Dark),
+            ("theme-light", Appearance::Light, ThemeMode::Light),
+        ] {
+            fixture.act(cx, |window, cx| window.click(button, cx));
+            cx.read(|cx| {
+                assert_eq!(cx.theme().mode, mode);
+                assert_eq!(fixture.workspace.read(cx).settings.appearance(), chosen);
+            });
+        }
+        fixture.act(cx, |window, cx| window.click("copy-mcp", cx));
+        let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert!(copied.unwrap().starts_with("claude mcp add neon -- "));
+        fixture.act(cx, |window, cx| window.click("settings-done", cx));
+        fixture.act(cx, |window, _| {
+            assert!(window.try_find("copy-mcp").is_none());
+        });
     }
 
     #[gpui_kit::test]

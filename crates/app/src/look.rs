@@ -3,9 +3,11 @@
 use std::{borrow::Cow, rc::Rc};
 
 use gpui_kit::{
-    App, AssetSource, SharedString,
-    component::{Theme, ThemeConfig},
+    App, AssetSource, Global, SharedString, Window, WindowAppearance,
+    component::{Theme, ThemeConfig, ThemeMode},
 };
+
+use crate::settings::Appearance;
 
 gpui_kit::assets::icon_assets!(Extra, [FilePlus, FolderPlus]);
 
@@ -35,6 +37,37 @@ pub fn init(cx: &mut App) {
     let theme = Theme::global_mut(cx);
     (theme.light_theme, theme.dark_theme) = (Rc::new(light), Rc::new(dark));
     Theme::change(mode, None, cx);
+}
+
+/// What the user chose, for windows that open later.
+struct Chosen(Appearance);
+
+impl Global for Chosen {}
+
+/// Shows Neon as the user chose, now and in windows that open later.
+pub fn apply(appearance: Appearance, window: &mut Window, cx: &mut App) {
+    cx.set_global(Chosen(appearance));
+    // The title bars, and the web pages that ask, follow this.
+    cx.set_window_appearance(match appearance {
+        Appearance::System => None,
+        Appearance::Light => Some(WindowAppearance::Light),
+        Appearance::Dark => Some(WindowAppearance::Dark),
+    });
+    sync(window, cx);
+}
+
+/// Shows the theme the user chose, in a new window or after the system changed.
+pub fn sync(window: &mut Window, cx: &mut App) {
+    let mode = match cx.try_global::<Chosen>().map(|chosen| chosen.0) {
+        Some(Appearance::Light) => ThemeMode::Light,
+        Some(Appearance::Dark) => ThemeMode::Dark,
+        // The app's own, since a window hears of a change only later.
+        Some(Appearance::System) => cx.window_appearance().into(),
+        None => window.appearance().into(),
+    };
+    if Theme::global(cx).mode != mode {
+        Theme::change(mode, Some(window), cx);
+    }
 }
 
 fn themes() -> [ThemeConfig; 2] {

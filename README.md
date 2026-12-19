@@ -64,6 +64,7 @@ neon
 | ⌘-click or ⌘↩ | Follow a `[[link]]` or web address; a link to no note makes the note |
 | `[[` | Complete a note's name |
 | ⌃⌘← and ⌃⌘→ | Back and forward |
+| ⌘, | Settings |
 | ⌘S | Save now; notes also save a second after you stop typing |
 
 In the files, arrow keys or `h` `j` `k` `l` move around, ↩ opens, `r` renames, `n`
@@ -82,6 +83,12 @@ The text takes Vim keys. Turn them off with View › Vim Keys; Neon remembers it
 - `"+y` and `"+p` use the clipboard; ⌘C and ⌘V work too.
 
 There are no macros, marks, folds or block selection yet.
+
+## Settings
+
+Open **Settings** in the sidebar, or press ⌘, to choose the theme and to copy the command
+that connects an agent. Neon has a light and a dark theme, and follows your computer until
+you choose one.
 
 ## Web pages
 
@@ -147,8 +154,8 @@ says the same.
 claude mcp add neon -- neon-mcp
 ```
 
-The Mac app has `neon-mcp` inside it. With no note open, the window shows the
-command with the right path and a button to copy it.
+The Mac app has `neon-mcp` inside it. **Settings** shows the command with the right
+path and a button to copy it.
 
 Any MCP client that starts a local server over stdio works the same way. The
 server uses the vault you chose in Neon, and follows when you open another.
