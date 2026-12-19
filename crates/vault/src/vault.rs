@@ -307,10 +307,14 @@ pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
 /// Where the vault is when nobody says: `$NEON_VAULT`, or `Neon` in the home
 /// folder. The app and the MCP server must agree on this.
 pub fn default_folder() -> Option<PathBuf> {
+    folder_from_environment().or_else(|| std::env::home_dir().map(|home| home.join("Neon")))
+}
+
+/// `$NEON_VAULT`, if it is set.
+pub fn folder_from_environment() -> Option<PathBuf> {
     std::env::var_os("NEON_VAULT")
         .filter(|folder| !folder.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join("Neon")))
 }
 
 /// Treats an entry that vanished during a walk as absent rather than as an error.

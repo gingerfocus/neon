@@ -49,6 +49,17 @@ impl Settings {
         self.set("vim", Value::Bool(on))
     }
 
+    /// The vault the user opened last, if it is still a folder.
+    pub fn vault(&self) -> Option<PathBuf> {
+        let folder = PathBuf::from(self.values.get("vault")?.as_str()?);
+        folder.is_dir().then_some(folder)
+    }
+
+    pub fn set_vault(&mut self, folder: &Path) -> io::Result<()> {
+        let folder = folder.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
+        self.set("vault", Value::String(folder.to_owned()))
+    }
+
     fn set(&mut self, key: &str, value: Value) -> io::Result<()> {
         self.values.insert(key.to_owned(), value);
         let Some(file) = &self.file else {
@@ -94,6 +105,19 @@ mod tests {
         Settings::read(&folder).set_vim(true).unwrap();
         let text = fs::read_to_string(folder.join(FILE)).unwrap();
         assert!(text.contains("later") && text.contains("vim"), "{text}");
+    }
+
+    #[test]
+    fn a_vault_that_is_gone_is_not_opened_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("Notes");
+        fs::create_dir(&vault).unwrap();
+        let mut settings = Settings::read(dir.path());
+        assert_eq!(settings.vault(), None);
+        settings.set_vault(&vault).unwrap();
+        assert_eq!(Settings::read(dir.path()).vault(), Some(vault.clone()));
+        fs::remove_dir(&vault).unwrap();
+        assert_eq!(Settings::read(dir.path()).vault(), None);
     }
 
     #[test]

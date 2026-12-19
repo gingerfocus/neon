@@ -6,7 +6,7 @@
 
 mod modal;
 
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, time::Duration};
 
 use gpui_kit::{
     App, ClipboardItem, Context, Edges, Entity, EventEmitter, FontWeight, HighlightStyle,
@@ -732,12 +732,28 @@ fn heading_offset(text: &str, heading: &str) -> Option<usize> {
     None
 }
 
-/// The shell command that connects an agent to this vault.
-fn mcp_command(root: &str) -> String {
+/// The shell command that connects an agent to this vault. `app` is the running
+/// program: the Mac app brings its own `neon-mcp`, which is not on the `PATH`.
+fn mcp_command(app: Option<&Path>, root: &str) -> String {
+    let server = app
+        .and_then(bundled_server)
+        .map_or_else(|| "neon-mcp".to_owned(), |path| shell_quote(&path));
     format!(
-        "claude mcp add neon -- neon-mcp --vault {}",
+        "claude mcp add neon -- {server} --vault {}",
         shell_quote(root)
     )
+}
+
+fn bundled_server(app: &Path) -> Option<String> {
+    let folder = app.parent()?.to_str()?;
+    let bundle = folder.strip_suffix("/Contents/MacOS")?;
+    // Started from the disk image or a place macOS made up: the path will not last.
+    let bundle = if bundle.starts_with("/Volumes/") || bundle.contains("/AppTranslocation/") {
+        "/Applications/Neon.app"
+    } else {
+        bundle
+    };
+    Some(format!("{bundle}/Contents/MacOS/neon-mcp"))
 }
 
 fn shell_quote(text: &str) -> String {
@@ -907,7 +923,7 @@ impl Pane {
             .root()
             .to_string_lossy()
             .into_owned();
-        let command = mcp_command(&root);
+        let command = mcp_command(std::env::current_exe().ok().as_deref(), &root);
         let (muted, foreground, mono) = {
             let theme = cx.theme();
             (
@@ -984,13 +1000,7 @@ impl Render for Pane {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::RefCell,
-        fs,
-        path::{Path, PathBuf},
-        rc::Rc,
-        time::Duration,
-    };
+    use std::{cell::RefCell, fs, path::PathBuf, rc::Rc, time::Duration};
 
     use gpui_kit::{
         AnyWindowHandle, Subscription, TestAppContext, WindowHandle, base::Root,
@@ -1594,10 +1604,21 @@ mod tests {
     #[test]
     fn the_command_quotes_the_vault_path_for_the_shell() {
         assert_eq!(
-            mcp_command("/Users/me/Notes"),
+            mcp_command(None, "/Users/me/Notes"),
             "claude mcp add neon -- neon-mcp --vault '/Users/me/Notes'"
         );
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        let server = |app: &str| bundled_server(Path::new(app));
+        let installed = "/Applications/Neon.app/Contents/MacOS/neon-mcp";
+        assert_eq!(server("/usr/local/bin/neon"), None);
+        assert_eq!(
+            server("/Volumes/Neon/Neon.app/Contents/MacOS/neon").as_deref(),
+            Some(installed)
+        );
+        assert_eq!(
+            server("/Users/me/My Apps/Neon.app/Contents/MacOS/neon").as_deref(),
+            Some("/Users/me/My Apps/Neon.app/Contents/MacOS/neon-mcp")
+        );
     }
 
     /// Presses keys written as `cw`, with special ones as `<escape>`.
