@@ -15,6 +15,10 @@ neon-vault = { path = "crates/vault" }
 serde_json = "1"
 tempfile = "3"
 
+# See vendor/README.md.
+[patch.crates-io]
+accesskit_macos = { path = "vendor/accesskit_macos" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
