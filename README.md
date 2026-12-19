@@ -18,11 +18,22 @@ project.
 Neon was a code editor written in Zig until v0.1.2. Version 0.2.0 is a rewrite in
 Rust; the old editor is kept at the `v0.1.2` tag.
 
+## Folders
+
+| Folder | What it holds |
+|---|---|
+| `Inbox/` | Work that agents published and you have not filed yet |
+| `Projects/<name>/` | One project |
+| Anywhere else | Your notes, however you like to keep them |
+
+An agent's document is a normal note. Its front matter says who made it, when, and
+which notes it was based on.
+
 ## Layout
 
 | Crate | What it is |
 |---|---|
-| `crates/vault` | Notes on disk, wikilinks, backlinks and search |
+| `crates/vault` | Notes on disk, wikilinks, backlinks, search, the inbox and projects |
 
 ## Development
 
