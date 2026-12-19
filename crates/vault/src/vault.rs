@@ -286,6 +286,15 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     move |error| Error::Io(path.to_path_buf(), error)
 }
 
+/// Where the vault is when nobody says: `$NEON_VAULT`, or `Neon` in the home
+/// folder. The app and the MCP server must agree on this.
+pub fn default_folder() -> Option<PathBuf> {
+    std::env::var_os("NEON_VAULT")
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join("Neon")))
+}
+
 /// Treats an entry that vanished during a walk as absent rather than as an error.
 fn gone_ok<T>(result: io::Result<T>, path: &Path) -> Result<Option<T>> {
     match result {

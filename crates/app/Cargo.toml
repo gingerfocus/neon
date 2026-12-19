@@ -1,0 +1,34 @@
+[package]
+name = "neon"
+description = "A native workstation for notes and the documents agents write"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui-kit = { version = "=1.0.0", features = ["tree-sitter-markdown"] }
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false }
+lsp-types = "=0.97.0"
+neon-vault.workspace = true
+notify = "9"
+
+# Compiles shaders at launch, so building does not need the full Xcode.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=1.0.0", features = ["test-support"] }
+tempfile.workspace = true
+
+# Draws the views into PNG files. Needs a GPU and the main thread, so it runs only
+# when asked for: NEON_PICTURES=<folder> cargo test -p neon --test pictures
+[[test]]
+name = "pictures"
+harness = false
+test = false

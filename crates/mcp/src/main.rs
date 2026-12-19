@@ -59,7 +59,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Mode, String> {
 }
 
 fn serve(folder: Option<PathBuf>) -> ExitCode {
-    let Some(folder) = folder.or_else(default_folder) else {
+    let Some(folder) = folder.or_else(neon_vault::default_folder) else {
         eprintln!("neon-mcp: no vault: pass --vault, set NEON_VAULT, or set HOME");
         return ExitCode::from(1);
     };
@@ -77,14 +77,6 @@ fn serve(folder: Option<PathBuf>) -> ExitCode {
             ExitCode::from(1)
         }
     }
-}
-
-/// The vault named by `NEON_VAULT`, else `Neon` in the home folder.
-fn default_folder() -> Option<PathBuf> {
-    std::env::var_os("NEON_VAULT")
-        .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join("Neon")))
 }
 
 /// Answers each line of stdin until its end. Bytes, not text, are read, so a
