@@ -45,6 +45,12 @@ pub fn setup(self: *Lua) void {
             .api = .{
                 .quit = nlua.api.quit,
             },
+            .shader = .{
+                .open = nlua.api.shaderOpen,
+                .close = nlua.api.shaderClose,
+            },
+            // populated by the runtime, run from the command line as `:name args`
+            .cmd = .{},
             .buf = .{
                 .next = nlua.buf.next,
                 .prev = nlua.buf.prev,

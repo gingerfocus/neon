@@ -1,19 +1,17 @@
 .{
-    .name = .futureproof,
-    .version = "0.0.0",
-    .fingerprint = 0x946c464dd75b0eb3, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.14.0",
+    .fingerprint = 0x993952ebf33b101a,
+    .name = .labelle_wgpu,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .@"wgpu-native" = .{
-            .url = "https://github.com/bronter/wgpu_native_zig/archive/refs/tags/v6.2.0.tar.gz",
-            .hash = "wgpu_native_zig-6.2.0-B9jeDMszAwDC_kDLa9gZMZp1NNQ6VE7blZ7OEcBUXycW",
+        .wgpu_native_zig = .{
+            .url = "git+https://github.com/snorm-dev/wgpu_native_zig#8aef4a9873637ba9444282f7a706eaa251f8d8e9",
+            .hash = "wgpu_native_zig-6.5.0-B9jeDCtzAwADQTiKl7pWvLrNC7pelV0GlH_ePoIse28g",
         },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
-        //"LICENSE",
-        //"README.md",
     },
 }

@@ -90,7 +90,12 @@ pub fn build(b: *std.Build) !void {
         })) |wgpu| {
             neon.addImport("wgpu", wgpu.module("wgpu"));
         }
-        neon.linkSystemLibrary("glfw", .{});
+        neon.linkSystemLibrary("glfw3", .{});
+        neon.linkSystemLibrary("freetype2", .{});
+        neon.link_libcpp = true;
+        neon.addAnonymousImport("font_ttf", .{
+            .root_source_file = b.path("etc/fonts/Inconsolata-SemiBold.ttf"),
+        });
     }
 
     if (usegtk) {
@@ -210,8 +215,10 @@ fn addLuaImport(
             .target = target,
             .optimize = optimize,
             .root_source_file = b.path("src/ffi/luajitc.zig"),
+            .link_libc = true,
         });
+        luajit_c.linkSystemLibrary("luajit", .{});
         module.addImport("syslua", luajit_c);
-        module.linkSystemLibrary("luajit-5.1", .{});
+        module.linkSystemLibrary("luajit", .{});
     }
 }

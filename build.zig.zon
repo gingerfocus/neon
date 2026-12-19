@@ -13,8 +13,7 @@
     },
     .dependencies = .{
         .terminal = .{
-            .url = "https://github.com/gingerfocus/thermit/archive/6ee896bb90d377eb4d5a12ddfea08eb7ed38b694.tar.gz",
-            .hash = "thermit-0.1.0-wTQBCEizAADugpfYHoTIPKDci7NA2D5GAwVeGIbnHJbO",
+            .path = "sub/thermit",
         },
         .@"luajit-build" = .{
             .url = "https://github.com/sackosoft/zig-luajit-build/archive/83801ee5c76938eb8704de6ae667437e63744588.tar.gz",
@@ -22,8 +21,7 @@
             .lazy = true,
         },
         .@"wgpu-native" = .{
-            .url = "https://github.com/bronter/wgpu_native_zig/archive/refs/tags/v6.2.0.tar.gz",
-            .hash = "wgpu_native_zig-6.2.0-B9jeDMszAwDC_kDLa9gZMZp1NNQ6VE7blZ7OEcBUXycW",
+            .path = "sub/wgpu_native_zig",
             .lazy = true,
         },
         .@"tree-sitter" = .{

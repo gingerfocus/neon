@@ -66,8 +66,8 @@ pub const UndoHistory = struct {
     pub fn init(allocator: std.mem.Allocator) UndoHistory {
         return UndoHistory{
             .allocator = allocator,
-            .undos = std.ArrayListUnmanaged(UndoAction){},
-            .redos = std.ArrayListUnmanaged(UndoAction){},
+            .undos = .empty,
+            .redos = .empty,
         };
     }
 

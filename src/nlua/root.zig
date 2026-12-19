@@ -287,9 +287,9 @@ pub fn print(L: ?*Lua.State) callconv(.c) c_int {
             return printError(L, curargidx, "<Unknown error: lua_tolstring returned NULL for tostring result>");
         }
 
-        nbuf.appendSlice(s[0..len]) catch unreachable;
+        nbuf.appendSlice(a, s[0..len]) catch unreachable;
         if (curargidx < nargs) {
-            nbuf.append(' ') catch unreachable;
+            nbuf.append(a, ' ') catch unreachable;
         }
         sys.lua_pop(L, 1);
     }
@@ -332,7 +332,7 @@ pub fn prettyPrint(L: ?*Lua.State) callconv(.c) c_int {
     const a = std.heap.c_allocator;
 
     var nbuf = std.ArrayList(u8).initCapacity(a, 80) catch unreachable;
-    defer nbuf.deinit();
+    defer nbuf.deinit(a);
 
     var state = PrintState{
         .buf = &nbuf,
@@ -366,14 +366,14 @@ fn neomacsPrintInner(L: ?*Lua.State, idx: c_int, state: *PrintState) !void {
         sys.LUA_TSTRING => {
             var len: usize = undefined;
             const ptr = sys.lua_tolstring(L, idx, &len);
-            try state.buf.appendSlice(ptr[0..len]);
+            try state.buf.appendSlice(state.a, ptr[0..len]);
         },
         sys.LUA_TFUNCTION => {
-            try std.fmt.format(state.buf.writer(), "<function {}>", .{state.functionCount});
+            try state.buf.print(state.a, "<function {}>", .{state.functionCount});
             state.functionCount += 1;
         },
         sys.LUA_TTABLE => {
-            try state.buf.appendSlice("{");
+            try state.buf.appendSlice(state.a, "{");
 
             state.indent += 2;
 
@@ -382,18 +382,18 @@ fn neomacsPrintInner(L: ?*Lua.State, idx: c_int, state: *PrintState) !void {
             sys.lua_pushnil(L); // first key
             while (sys.lua_next(L, -2) != 0) {
                 if (first) {
-                    try state.buf.append('\n');
+                    try state.buf.append(state.a, '\n');
                     first = false;
                 } else {
-                    try state.buf.appendSlice(",\n");
+                    try state.buf.appendSlice(state.a, ",\n");
                 }
 
                 // uses 'key' (at index -2) and 'value' (at index -1)
                 const key = sys.lua_tolstring(L, -2, null); // may not be a string
                 //
-                try state.buf.appendNTimes(' ', state.indent);
+                try state.buf.appendNTimes(state.a, ' ', state.indent);
 
-                try std.fmt.format(state.buf.writer(), "{s}: ", .{key});
+                try state.buf.print(state.a, "{s}: ", .{std.mem.span(key)});
 
                 neomacsPrintInner(L, -1, state) catch unreachable;
                 // removes 'value'; keeps 'key' for next iteration
@@ -403,20 +403,20 @@ fn neomacsPrintInner(L: ?*Lua.State, idx: c_int, state: *PrintState) !void {
             state.indent -= 2;
 
             if (!first) {
-                try state.buf.append('\n');
-                try state.buf.appendNTimes(' ', state.indent);
+                try state.buf.append(state.a, '\n');
+                try state.buf.appendNTimes(state.a, ' ', state.indent);
             }
 
-            try state.buf.appendSlice("}");
+            try state.buf.appendSlice(state.a, "}");
         },
         sys.LUA_TNUMBER => {
             const val = sys.lua_tonumber(L, idx);
             const v: isize = @intFromFloat(val);
-            try std.fmt.format(state.buf.writer(), "{}", .{v});
+            try state.buf.print(state.a, "{}", .{v});
         },
         sys.LUA_TBOOLEAN => {
             const val = sys.lua_toboolean(L, idx);
-            try std.fmt.format(state.buf.writer(), "{}", .{val != 0});
+            try state.buf.print(state.a, "{}", .{val != 0});
         },
         sys.LUA_TNONE => {},
         else => unreachable,

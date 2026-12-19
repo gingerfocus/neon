@@ -11,7 +11,7 @@ const BackendWayland = @import("BackendWaylandCairo.zig");
 const BackendGtk = @import("BackendGtk.zig");
 pub const BackendLog = @import("BackendLog.zig");
 const BackendHeadless = @import("BackendHeadless.zig");
-// const BackendWgpu = @import("BackendGlfwWgpu.zig");
+// BackendGlfwWgpu is imported conditionally when options.usewgpu is enabled
 
 // arena: std.heap.ArenaAllocator,
 dataptr: *anyopaque,
@@ -55,9 +55,14 @@ pub fn init(a: std.mem.Allocator, args: root.Args) !Self {
             return headless.backend();
         },
         .Wgpu => {
-            unreachable; // not implemented
-            // const wgpu = try BackendWgpu.init(a);
-            // return wgpu.backend();
+            if (!options.usewgpu) {
+                std.log.err("wgpu backend is disabled", .{});
+                return error.WgpuBackendDisabled;
+            } else {
+                const BackendWgpu = @import("BackendGlfwWgpu.zig");
+                const wgpu = try BackendWgpu.init(a);
+                return wgpu.backend();
+            }
         },
     }
 }
@@ -86,6 +91,14 @@ pub inline fn setCursor(self: *Self, pos: lib.Vec2, curosr_type: VTable.CursorTy
     return self.vtable.setCursor(self.dataptr, pos, curosr_type);
 }
 
+/// Request that the shader at `path` is rendered over the cells in `view`
+/// this frame. Must be called between `render(.begin)` and `render(.end)`
+/// every frame the shader should stay visible. Backends that cannot run
+/// shaders leave `drawShader` null and this is a no-op.
+pub inline fn drawShader(self: *Self, view: lib.Vec4, path: []const u8) void {
+    if (self.vtable.drawShader) |f| f(self.dataptr, view, path);
+}
+
 pub const VTable = struct {
     pub const RenderMode = enum { begin, end };
     pub const CursorType = trm.CursorStyle;
@@ -98,6 +111,8 @@ pub const VTable = struct {
     setCursor: *const fn (self: *anyopaque, position: lib.Vec2, curosr_type: CursorType) void,
     poll: *const fn (self: *anyopaque, timeout: i32) Event,
     deinit: *const fn (self: *anyopaque) void,
+    /// Optional: render a live, hot-reloaded shader file over a cell region.
+    drawShader: ?*const fn (self: *anyopaque, view: lib.Vec4, path: []const u8) void = null,
 };
 
 pub const Color = trm.Color;

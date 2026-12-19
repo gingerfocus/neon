@@ -30,7 +30,7 @@ const thunk = struct {
     fn pollEvent(ptr: *anyopaque, timeout: i32) Backend.Event {
         _ = ptr;
 
-        std.time.sleep(@as(u64, @intCast(timeout)) * std.time.ns_per_ms);
+        root.io.sleep(.fromMilliseconds(timeout), .awake) catch {};
 
         return Backend.Event.Timeout;
     }

@@ -100,7 +100,7 @@ pub fn init(
 
         var rbuf: [4096]u8 = undefined;
         var rd = file.reader(root.io, &rbuf);
-        const data = try rd.allocRemainingAlignedSentinel(a, 0, 128 * 1024);
+        const data = try rd.interface.allocRemainingAlignedSentinel(a, .limited(128 * 1024), .of(u8), 0);
         try roper.append(a, data[0 .. data.len - 1]);
     } else |err| root.log(@src(), .debug, "failed to open file: {}", .{err});
 

@@ -2,7 +2,7 @@
   lib,
   stdenv,
   callPackage,
-  # zig,
+  zig,
   luajit,
   tree-sitter,
   tree-sitter-grammars,
@@ -16,18 +16,23 @@
   gobject-introspection,
   freetype,
   atk,
-  glfw
+  glfw,
 }:
 stdenv.mkDerivation {
   pname = "neomacs";
   version = "0.1.0";
 
-  src = ./../..;
+  src = ./.;
+
+  nativeBuildInputs = [
+    zig.hook
+    pkg-config
+    wayland-scanner
+  ];
 
   buildInputs = [
     ## Basic Dependencies
     luajit # we can statically build this, not strictly necessary, the headers are nice
-    # (luajit.withPackages (ps: (with ps; [fennel])))
 
     ## Gtk Dependencies
     gtk3
@@ -35,9 +40,7 @@ stdenv.mkDerivation {
     gobject-introspection
 
     ## Wayland Dependencies
-    pkg-config
     wayland
-    wayland-scanner
     wayland-protocols
     libxkbcommon
     freetype
@@ -45,11 +48,12 @@ stdenv.mkDerivation {
 
     # Gpu Dependencies
     glfw
-
-    # tree-sitter
-    # tree-sitter-grammars.tree-sitter-zig
   ];
 
-  # nativeBuildInputs = [zig.hook];
-  # zigBuildFlags = ["--system" "${callPackage ./neomacs-zig-zon.nix {}}" "-Dstatic=false"];
+  # HACK: nixpkgs zig (0.16.0) matches the local dev compiler
+  zigBuildFlags = [
+    "--system"
+    "${callPackage ./neomacs-zig-zon.nix {}}"
+    "-Dstatic=false"
+  ];
 }

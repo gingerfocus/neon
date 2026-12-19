@@ -80,6 +80,16 @@ M.compat = function()
     neon.cmd.e = neon.buf.editini
     neon.cmd.bn = neon.buf.next
     neon.cmd.bp = neon.buf.prev
+
+    -- :shader [path|%] [full|right]   live preview a wgsl shader (wgpu only)
+    -- :shader off                     close the preview
+    neon.cmd.shader = function(path, layout)
+        if path == "off" then
+            neon.shader.close()
+        else
+            neon.shader.open(path, layout)
+        end
+    end
 end
 
 -- setmetatable(M, {

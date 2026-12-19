@@ -703,12 +703,12 @@ const functions = struct {
 
             // TODO: the wayland server supplies this but i dont want to worry
             // about that
-            var child = std.process.spawn(root.io, .{ .allocator = state.a, .argv = &.{ "wl-copy", selection.items } }) catch {
+            var child = std.process.spawn(root.io, .{ .argv = &.{ "wl-copy", selection.items } }) catch {
                 root.log(@src(), .err, "failed to spawn wl-copy", .{});
                 buffer.target = null;
                 return;
             };
-            _ = try child.wait();
+            _ = try child.wait(root.io);
 
             // TODO: this should reset by something else
             buffer.target = null;

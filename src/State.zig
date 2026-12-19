@@ -48,6 +48,9 @@ commandbuffer: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 },
 
 resized: bool = false,
 
+/// The shader file being previewed, if any. See `openShader`.
+shader: ?ShaderView = null,
+
 autocommands: Autocommands = .{},
 
 pub const Autocommands = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged(km.KeyFunction));
@@ -80,7 +83,7 @@ pub fn init(a: std.mem.Allocator, args: Args) anyerror!State {
         return err;
     };
 
-    var buffers = std.ArrayListUnmanaged(*Buffer){};
+    var buffers: std.ArrayListUnmanaged(*Buffer) = .empty;
     for (args.files) |f| {
         const buffer = try a.create(Buffer);
         root.log(@src(), .debug, "opening file ({s})", .{f});
@@ -118,7 +121,7 @@ pub fn makeComponents(state: *State) !void {
     const size = state.backend.getSize();
     const rootView =
         // View{ 0, 0, size.row, size.col };
-        View{ .x = 0, .y = 0, .w = size.row, .h = size.col };
+        View{ .x = 0, .y = 0, .w = size.col, .h = size.row };
 
     {
         const statusBarView = View{
@@ -183,6 +186,57 @@ pub fn makeComponents(state: *State) !void {
         };
         try state.components.put(state.a, id.next(), .{ .comp = commandLine, .view = commandView });
     }
+
+    if (state.shader) |shader| {
+        const editorHeight = rootView.h -| statusbarHeight;
+        const shaderView = switch (shader.layout) {
+            .full => View{ .x = 0, .y = 0, .w = rootView.w, .h = editorHeight },
+            .right => View{ .x = rootView.w / 2, .y = 0, .w = rootView.w - rootView.w / 2, .h = editorHeight },
+        };
+        const shaderPreview = Component{
+            .dataptr = undefined,
+            .vtable = &.{
+                .renderFn = ShaderPreview.render,
+            },
+        };
+        try state.components.put(state.a, id.next(), .{ .comp = shaderPreview, .view = shaderView });
+    }
+}
+
+/// Throw away every component and lay them out again for the current backend
+/// size and state.
+pub fn relayout(state: *State) !void {
+    state.components.clearRetainingCapacity();
+    try makeComponents(state);
+}
+
+pub const ShaderView = struct {
+    /// Owned by the state allocator.
+    path: []const u8,
+    layout: Layout = .full,
+
+    pub const Layout = enum {
+        /// Cover the whole editor area (everything above the status bar).
+        full,
+        /// Cover the right half of the editor area.
+        right,
+    };
+};
+
+/// Show a live preview of the shader at `path`. The backend reloads it whenever
+/// the file changes on disk.
+pub fn openShader(state: *State, path: []const u8, layout: ShaderView.Layout) !void {
+    const owned = try state.a.dupe(u8, path);
+    if (state.shader) |old| state.a.free(old.path);
+    state.shader = .{ .path = owned, .layout = layout };
+    try state.relayout();
+}
+
+pub fn closeShader(state: *State) !void {
+    const old = state.shader orelse return;
+    state.a.free(old.path);
+    state.shader = null;
+    try state.relayout();
 }
 
 pub const sidebarWidth = 3;
@@ -200,6 +254,7 @@ const StatusBar = @import("components/StatusBar.zig");
 const LineNumbers = @import("components/LineNumbers.zig");
 const MainEditor = @import("components/MainEditor.zig");
 const CommandLine = @import("components/CommandLine.zig");
+const ShaderPreview = @import("components/ShaderPreview.zig");
 
 pub fn draw(state: *State) !void {
 
@@ -209,8 +264,8 @@ pub fn draw(state: *State) !void {
     // }
 
     if (state.resized) {
-        // TODO: impl
         state.resized = false;
+        try state.relayout();
     }
 
     state.backend.render(.begin);
@@ -231,6 +286,7 @@ pub fn deinit(state: *State) void {
     std.log.debug("deiniting state", .{});
 
     state.commandbuffer.deinit(state.a);
+    if (state.shader) |shader| state.a.free(shader.path);
 
     // for (state.autocommands.values()) |list| for (list.items) |*kf| kf.deinit(state.L, state.a);
     // state.autocommands.deinit(state.a);
@@ -459,6 +515,7 @@ const testing = std.testing;
 
 test "see what happens ts ts" {
     const a = testing.allocator;
+    root.io = testing.io;
 
     const lua = Lua.init(false);
 
@@ -487,7 +544,7 @@ test "see what happens ts ts" {
         .backend = undefined,
         .L = lua,
         .scratchbuffer = scratch,
-        .buffers = .{},
+        .buffers = .empty,
         .bufferindex = null,
         .keymaps = keysmap,
     };

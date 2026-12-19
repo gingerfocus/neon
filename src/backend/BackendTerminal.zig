@@ -83,7 +83,7 @@ const thunk = struct {
 
     fn getSize(ptr: *anyopaque) lib.Vec2 {
         const self = @as(*TerminalBackend, @ptrCast(@alignCast(ptr)));
-        return .{ .row = self.terminal.size.x, .col = self.terminal.size.y };
+        return .{ .row = self.terminal.size.y, .col = self.terminal.size.x };
     }
 
     fn deinit(ptr: *anyopaque) void {

@@ -5,6 +5,7 @@ pub usingnamespace @cImport({
     @cInclude("GLFW/glfw3.h");
     if (builtin.os.tag == .linux) {
         @cDefine("GLFW_EXPOSE_NATIVE_WAYLAND", "1");
+        @cDefine("GLFW_EXPOSE_NATIVE_X11", "1");
         @cInclude("GLFW/glfw3native.h");
     }
 
