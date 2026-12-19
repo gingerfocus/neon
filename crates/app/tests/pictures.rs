@@ -4,10 +4,7 @@
 //!
 //! It has its own `main` because macOS only draws from the main thread.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use gpui_kit::{
     App, AppContext as _, Entity, HeadlessAppContext, Window,
@@ -20,7 +17,7 @@ use neon::{
     workspace::Workspace,
 };
 use neon_kamio::Client;
-use neon_vault::{Format, NewAsset, NotePath, Vault};
+use neon_vault::{Address, Format, NewAsset, NotePath, Revision, Vault};
 
 const REPORT: &str = "The transfer from [[Two bodies]] holds to about 0.1 % once the
 burn is split, which agrees with [[Launch window]]. The drag term is
@@ -104,25 +101,46 @@ fn main() {
         );
     }
     welcome(&mut cx, &folder.join("welcome.png"));
-    for (name, signing_in) in [("publish", false), ("sign-in", true)] {
-        let store = dir.path().join("no-account.json");
-        publish_bar(
-            &mut cx,
-            store,
-            signing_in,
-            &folder.join(format!("{name}.png")),
-        );
+    let vault = Vault::open(dir.path()).unwrap();
+    for (name, signing_in, published) in [
+        ("publish", false, None),
+        ("sign-in", true, None),
+        ("published", false, Some("<html>")),
+        ("published-older", false, Some("<html>old")),
+    ] {
+        if let Some(text) = published {
+            let address = Address {
+                name: "e83940ed2384853a.html".into(),
+                url: "https://kamio.ink/blob/e83940ed2384853a.html".into(),
+                text: Revision::of(text),
+            };
+            vault.keep_address(&report, address).unwrap();
+        }
+        let to = folder.join(format!("{name}.png"));
+        publish_bar(&mut cx, &vault, &report, signing_in, &to);
     }
     let empty = dir.path().join("Empty");
     picture(&mut cx, &empty, &folder.join("empty.png"), None, None, None);
 }
 
 /// The bar above a web page. Without an account, it never asks the server.
-fn publish_bar(cx: &mut HeadlessAppContext, store: PathBuf, signing_in: bool, to: &Path) {
+fn publish_bar(
+    cx: &mut HeadlessAppContext,
+    vault: &Vault,
+    page: &NotePath,
+    signing_in: bool,
+    to: &Path,
+) {
+    let (vault, path) = (vault.clone(), page.clone());
+    let store = vault.root().join("no-account.json");
     let handle = cx
         .open_window(size(px(900.), px(60.)), |window, cx| {
             let client = Client::new("http://127.0.0.1:9", store);
-            let view = cx.new(|_| PublishBar::new(Page::new("<html>"), Some(client)));
+            let view = cx.new(|cx| {
+                let mut bar = PublishBar::new(vault, path, Page::new("<html>"), Some(client));
+                bar.refresh(cx);
+                bar
+            });
             cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
         })
         .unwrap();

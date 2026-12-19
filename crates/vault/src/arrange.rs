@@ -50,6 +50,8 @@ impl Vault {
             let _lock = self.lock()?;
             let before = Index::build(self)?;
             self.rename_locked(from, to)?;
+            // The move stands even if this fails: a page is also known by its text.
+            let _ = self.pages_moved_locked(&[(from.clone(), to.clone())]);
             (before, self.names_after())
         };
         Ok(self.relink(before, after, vec![(from.clone(), to.clone())]))
@@ -113,6 +115,7 @@ impl Vault {
             }
             fs::rename(&from_dir, &to_dir).map_err(io_at(&to_dir))?;
             sync_parent(&to_dir);
+            let _ = self.pages_moved_locked(&notes);
             (before, self.names_after(), notes)
         };
         Ok(self.relink(before, after, notes))

@@ -1,6 +1,6 @@
 //! The bar above a web page: it puts the page on Kamio and shows where it is.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui_kit::{
     ClipboardItem, Context, Entity, Render, SharedString, Subscription, Window,
@@ -14,16 +14,22 @@ use gpui_kit::{
     px,
 };
 use neon_kamio::{ACCOUNT_PAGE, Client, Error, Published};
+use neon_vault::{Address, NotePath, Revision, Vault};
 
 use crate::web::Page;
 
 pub struct PublishBar {
+    vault: Vault,
+    /// Shared with an upload that is under way, since the page may move meanwhile.
+    path: Arc<Mutex<NotePath>>,
     page: Page,
+    /// The text on screen.
+    current: Revision,
     /// `None` when there is nowhere to keep a sign-in.
     kamio: Option<Client>,
     state: State,
-    /// The last page put on Kamio from here, and its text.
-    published: Option<(Published, Arc<str>)>,
+    /// Where versions of this page are, oldest first.
+    published: Vec<Address>,
     /// Why the last thing asked for did not work.
     problem: Option<SharedString>,
 }
@@ -39,13 +45,38 @@ enum State {
 }
 
 impl PublishBar {
-    pub fn new(page: Page, kamio: Option<Client>) -> Self {
+    pub fn new(vault: Vault, path: NotePath, page: Page, kamio: Option<Client>) -> Self {
         Self {
+            vault,
+            path: Arc::new(Mutex::new(path)),
+            current: Revision::of(&page.text()),
             page,
             kamio,
             state: State::Ready,
-            published: None,
+            published: Vec::new(),
             problem: None,
+        }
+    }
+
+    /// Looks again at the page, and at where it was published.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.current = Revision::of(&self.page.text());
+        self.find_addresses();
+        cx.notify();
+    }
+
+    /// Follows the page to a new place.
+    pub fn moved(&self, path: NotePath) {
+        *self.path.lock().unwrap_or_else(PoisonError::into_inner) = path;
+    }
+
+    fn find_addresses(&mut self) {
+        match self.vault.addresses(&path_now(&self.path), &self.current) {
+            Ok(addresses) => self.published = addresses,
+            Err(error) => {
+                self.problem =
+                    Some(format!("Could not read where it was published: {error}").into());
+            }
         }
     }
 
@@ -80,6 +111,8 @@ impl PublishBar {
                         if matches!(error, Error::BadToken) {
                             this.ask_token(window, cx);
                         }
+                        // Part of it may have been done.
+                        this.find_addresses();
                         this.problem = Some(sentence(&error).into());
                     }
                 }
@@ -93,24 +126,58 @@ impl PublishBar {
     /// Puts the page on Kamio as it is on screen now.
     fn publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.page.text();
-        let sent = text.clone();
+        let (vault, path) = (self.vault.clone(), self.path.clone());
         self.ask(
             "Publishing…",
-            move |kamio| kamio.publish(&sent),
-            move |this, published, _, _| this.published = Some((published, text)),
+            // The address is saved here, so closing the window does not lose it.
+            move |kamio| {
+                let Published { filename, url } = kamio.publish(&text)?;
+                let address = Address {
+                    name: filename,
+                    url,
+                    text: Revision::of(&text),
+                };
+                let kept = vault.keep_address(&path_now(&path), address.clone());
+                Ok((address, kept))
+            },
+            |this, (address, kept), _, _| match kept {
+                Ok(()) => this.find_addresses(),
+                Err(error) => {
+                    this.problem = Some(
+                        format!("It is at {}, but saving that failed: {error}", address.url).into(),
+                    );
+                    this.published.push(address);
+                }
+            },
             window,
             cx,
         );
     }
 
+    /// Takes down every version of the page.
     fn take_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((published, _)) = self.published.clone() else {
-            return;
-        };
+        let (vault, addresses) = (self.vault.clone(), self.published.clone());
         self.ask(
             "Taking it down…",
-            move |kamio| kamio.remove(&published),
-            |this, (), _, _| this.published = None,
+            move |kamio| {
+                let mut kept = Ok(());
+                for Address { name, url, .. } in addresses {
+                    let page = Published {
+                        filename: name,
+                        url,
+                    };
+                    kamio.remove(&page)?;
+                    kept = kept.and(vault.drop_address(&page.filename));
+                }
+                Ok(kept)
+            },
+            |this, kept, _, _| {
+                this.published.clear();
+                if let Err(error) = kept {
+                    this.problem =
+                        Some(format!("It is down, but saving that failed: {error}").into());
+                }
+            },
             window,
             cx,
         );
@@ -182,6 +249,10 @@ impl PublishBar {
             .outline(),
         ]
     }
+}
+
+fn path_now(path: &Mutex<NotePath>) -> NotePath {
+    path.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// An error as a sentence on its own.
@@ -256,14 +327,16 @@ impl Render for PublishBar {
         let publish = |label, cx: &mut Context<Self>| {
             Self::button("publish", label, cx, Self::publish).primary()
         };
-        match &self.published {
+        let same = |address: &&Address| address.text == self.current;
+        let current = self.published.iter().find(same);
+        match current.or(self.published.last()) {
             None => bar
                 .child(says(
                     "Only on this computer. Publishing lets anyone with the link read it.".into(),
                 ))
                 .child(publish("Publish", cx)),
-            Some((published, text)) => {
-                let current = **text == *self.page.text();
+            Some(published) => {
+                let current = current.is_some();
                 let shown = if current {
                     published.url.clone()
                 } else {
@@ -347,9 +420,12 @@ mod tests {
         // The bar really waits for another thread, which the scheduler refuses by default.
         cx.executor().allow_parking();
         let client = Client::new(server, store.to_owned());
+        let vault = Vault::open(store.parent().unwrap()).unwrap();
+        let path = NotePath::new("Page.html").unwrap();
         let mut made = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|_| PublishBar::new(Page::new("<html>one"), Some(client)));
+            let view =
+                cx.new(|_| PublishBar::new(vault, path, Page::new("<html>one"), Some(client)));
             made = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -367,18 +443,20 @@ mod tests {
     const PAGE: &str =
         "201 Created\n\n{\"filename\":\"abc.html\",\"url\":\"https://kamio.ink/blob/abc.html\"}";
 
+    const NEXT_PAGE: &str =
+        "201 Created\n\n{\"filename\":\"def.html\",\"url\":\"https://kamio.ink/blob/def.html\"}";
+
     #[gpui_kit::test]
     fn one_click_publishes_the_page_and_another_takes_it_down(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (server, served) = kamio(vec![PAGE, "200 OK"]);
+        let (server, served) = kamio(vec![PAGE, NEXT_PAGE, "200 OK", "200 OK"]);
         let store = dir.path().join("client.json");
         std::fs::write(&store, format!(r#"{{"servers":{{"{server}":"session"}}}}"#)).unwrap();
         let (bar, cx) = bar(cx, &server, &store);
 
         click(cx, "publish");
         bar.read_with(cx, |bar, _| {
-            let (published, _) = bar.published.as_ref().unwrap();
-            assert_eq!(published.url, "https://kamio.ink/blob/abc.html");
+            assert_eq!(bar.published[0].url, "https://kamio.ink/blob/abc.html");
         });
         click(cx, "copy-link");
         let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
@@ -390,18 +468,41 @@ mod tests {
             assert!(window.try_find("publish").is_none());
             bar.update(cx, |bar, cx| {
                 bar.page.replace("<html>two");
-                cx.notify();
+                bar.refresh(cx);
             });
             window.render_frame(cx);
             assert!(window.try_find("publish").is_some());
         });
 
+        click(cx, "publish");
+
+        // A window opened later knows both addresses, wherever the page is by then.
+        let vault = bar.read_with(cx, |bar, _| bar.vault.clone());
+        let (old, new) = (NotePath::new("Page.html"), NotePath::new("New.html"));
+        let (old, new) = (old.unwrap(), new.unwrap());
+        vault.create(&old, "<html>two").unwrap();
+        vault.move_note(&old, &new).unwrap();
+        bar.update(cx, |bar, cx| {
+            bar.published.clear();
+            bar.moved(new.clone());
+            bar.refresh(cx);
+            assert_eq!(bar.published.len(), 2);
+        });
+        click(cx, "copy-link");
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.unwrap(), "https://kamio.ink/blob/def.html");
+
         click(cx, "take-down");
-        bar.read_with(cx, |bar, _| assert!(bar.published.is_none()));
+        bar.read_with(cx, |bar, _| {
+            assert!(bar.published.is_empty() && bar.problem.is_none());
+            assert!(vault.addresses(&new, &bar.current).unwrap().is_empty());
+        });
         let asked = served.join().unwrap();
         assert!(asked[0].starts_with("POST /api/v1/priv/blobs?ext=html "));
         assert!(asked[0].ends_with("\r\n\r\n<html>one"), "{}", asked[0]);
-        assert!(asked[1].starts_with("DELETE /api/v1/priv/blobs/abc.html "));
+        assert!(asked[1].ends_with("\r\n\r\n<html>two"), "{}", asked[1]);
+        assert!(asked[2].starts_with("DELETE /api/v1/priv/blobs/abc.html "));
+        assert!(asked[3].starts_with("DELETE /api/v1/priv/blobs/def.html "));
     }
 
     #[gpui_kit::test]
@@ -432,7 +533,7 @@ mod tests {
         });
         cx.run_until_parked();
         bar.read_with(cx, |bar, _| {
-            assert!(bar.published.is_some() && bar.problem.is_none());
+            assert!(!bar.published.is_empty() && bar.problem.is_none());
         });
         let asked = served.join().unwrap();
         assert!(asked[1].contains(r#"{"token":"right"}"#));
@@ -452,7 +553,7 @@ mod tests {
             assert_eq!(problem.as_ref(), "Your Kamio account is full.");
         });
         click(cx, "publish");
-        bar.read_with(cx, |bar, _| assert!(bar.published.is_some()));
+        bar.read_with(cx, |bar, _| assert!(!bar.published.is_empty()));
         served.join().unwrap();
     }
 }

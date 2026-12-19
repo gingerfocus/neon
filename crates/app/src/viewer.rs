@@ -64,10 +64,10 @@ impl Viewer {
         });
         let page = Page::new("");
         let mut viewer = Self {
+            shown: None,
+            bar: cx.new(|_| PublishBar::new(vault.clone(), path.clone(), page.clone(), kamio)),
             vault,
             path,
-            shown: None,
-            bar: cx.new(|_| PublishBar::new(page.clone(), kamio)),
             page,
             #[cfg(target_os = "macos")]
             view: None,
@@ -83,6 +83,7 @@ impl Viewer {
                 .is_err()
         });
         viewer.read();
+        viewer.bar.update(cx, PublishBar::refresh);
         viewer.show(links, window, cx);
         viewer.focus.focus(window, cx);
         viewer
@@ -110,8 +111,9 @@ impl Viewer {
     }
 
     /// Follows the file to a new place.
-    pub fn moved(&mut self, path: NotePath, window: &mut Window) {
+    pub fn moved(&mut self, path: NotePath, window: &mut Window, cx: &mut Context<Self>) {
         window.set_window_title(path.name());
+        self.bar.update(cx, |bar, _| bar.moved(path.clone()));
         self.path = path;
     }
 
@@ -119,7 +121,7 @@ impl Viewer {
     pub fn check_disk(&mut self, cx: &mut Context<Self>) {
         if self.read() {
             // Its text may be newer than what is on Kamio.
-            self.bar.update(cx, |_, cx| cx.notify());
+            self.bar.update(cx, PublishBar::refresh);
             #[cfg(target_os = "macos")]
             if let Some(view) = &self.view
                 && let Err(error) = view.read(cx).raw().reload()

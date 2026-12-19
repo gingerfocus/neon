@@ -280,6 +280,13 @@ impl Vault {
         Ok(temp)
     }
 
+    /// Puts `text` in place of the file `name` in `.neon`. The caller must hold the lock.
+    pub(crate) fn write_hidden(&self, name: &str, text: &str) -> Result<()> {
+        let temp = self.write_temp(text, None)?;
+        let file = self.root.join(".neon").join(name);
+        fs::rename(&temp.0, &file).map_err(io_at(&file))
+    }
+
     fn make_folders(&self, path: &NotePath) -> Result<()> {
         let dir = self.root.join(path.folder());
         fs::create_dir_all(&dir).map_err(io_at(&dir))
@@ -331,7 +338,7 @@ fn link_error(error: io::Error, path: &NotePath, dest: &Path) -> Error {
     }
 }
 
-fn refuse_symlink(path: &Path) -> Result<()> {
+pub(crate) fn refuse_symlink(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let error = io::Error::new(ErrorKind::InvalidInput, "is a symbolic link");

@@ -14,6 +14,7 @@ mod inbox;
 mod index;
 mod link;
 mod path;
+mod published;
 mod vault;
 
 pub use arrange::Moved;
@@ -23,4 +24,5 @@ pub use inbox::{Format, INBOX, InboxItem, NewAsset, Provenance, page};
 pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution};
 pub use link::{Link, links};
 pub use path::{FolderPath, NotePath};
+pub use published::Address;
 pub use vault::{Entry, Note, Revision, Vault};
