@@ -51,8 +51,16 @@ impl Settings {
 
     /// The vault the user opened last, if it is still a folder.
     pub fn vault(&self) -> Option<PathBuf> {
-        let folder = PathBuf::from(self.values.get("vault")?.as_str()?);
-        folder.is_dir().then_some(folder)
+        self.remembered().filter(|folder| folder.is_dir())
+    }
+
+    /// The vault the user opened last, if it is gone, as when a disk is not mounted.
+    pub fn missing_vault(&self) -> Option<PathBuf> {
+        self.remembered().filter(|folder| !folder.is_dir())
+    }
+
+    fn remembered(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(self.values.get("vault")?.as_str()?))
     }
 
     pub fn set_vault(&mut self, folder: &Path) -> io::Result<()> {
@@ -117,7 +125,9 @@ mod tests {
         settings.set_vault(&vault).unwrap();
         assert_eq!(Settings::read(dir.path()).vault(), Some(vault.clone()));
         fs::remove_dir(&vault).unwrap();
-        assert_eq!(Settings::read(dir.path()).vault(), None);
+        let settings = Settings::read(dir.path());
+        assert_eq!(settings.vault(), None);
+        assert_eq!(settings.missing_vault(), Some(vault));
     }
 
     #[test]

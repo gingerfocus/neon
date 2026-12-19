@@ -31,8 +31,9 @@ packaging/mac.sh
 open target/mac/Neon-*.dmg      # drag Neon to Applications
 ```
 
-Neon opens `~/Neon`. File › Open Vault… (⌘O) opens another folder and remembers it;
-Neon makes an `Inbox` folder there if it has none. The app is not signed with a
+The first start asks which folder holds your notes, and Neon opens that one from then
+on. File › Open Vault… (⌘O) changes it. Neon makes an `Inbox` folder there if it has
+none. The app is not signed with a
 Developer ID, so build it on the Mac that will run it: macOS blocks a downloaded
 copy.
 

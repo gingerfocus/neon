@@ -7,6 +7,7 @@ pub mod settings;
 pub mod sidebar;
 mod vim;
 mod watch;
+pub mod welcome;
 pub mod workspace;
 
 pub use workspace::run;
