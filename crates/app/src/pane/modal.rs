@@ -62,7 +62,7 @@ impl Pane {
     pub fn set_vim(&mut self, on: bool, cx: &mut Context<Self>) {
         if on != self.modal.is_some() {
             self.modal = on.then(Modal::default);
-            self.draw_block(cx);
+            self.redraw_block(cx);
             cx.notify();
         }
     }
@@ -234,11 +234,18 @@ impl Pane {
     pub(super) fn redraw_block(&mut self, cx: &mut Context<Self>) {
         self.block.clear(cx);
         self.drawn_block = None;
+        self.block_for = None;
         self.draw_block(cx);
     }
 
     /// Draws the cursor as a block, or takes the block away.
     pub(super) fn draw_block(&mut self, cx: &mut Context<Self>) {
+        let state = self.editor.read(cx);
+        let place = (state.selected_range(), state.cursor());
+        if self.block_for.as_ref() == Some(&place) {
+            return;
+        }
+        self.block_for = Some(place);
         let range = if self.modal.is_some() && self.document.is_some() {
             let text = self.text(cx);
             self.ask_vim(&text, cx, |vim, view| vim.block(view))

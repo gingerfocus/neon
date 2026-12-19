@@ -21,19 +21,16 @@ pub struct Vault {
     root: PathBuf,
 }
 
-/// A note's file, without its text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub path: NotePath,
-    pub modified: SystemTime,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub path: NotePath,
     pub text: String,
     pub revision: Revision,
 }
+
+/// Tells whether a file was written since it was last looked at. See [`Vault::stamp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamp(u64, u64, SystemTime);
 
 /// Identifies a note's exact content: the SHA-256 of its bytes, in lowercase hex.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -80,14 +77,15 @@ impl Vault {
 
     /// Every note, sorted by path. Hidden files and folders, symlinks and other
     /// file types are skipped, as are names [`NotePath`] refuses.
-    pub fn list(&self) -> Result<Vec<Entry>> {
+    pub fn list(&self) -> Result<Vec<NotePath>> {
         Ok(self.scan()?.0)
     }
 
     /// Every note as in [`Vault::list`], and every folder that could hold one,
-    /// empty ones included. Both are sorted; the root is left out.
-    pub fn scan(&self) -> Result<(Vec<Entry>, Vec<FolderPath>)> {
-        let mut entries = Vec::new();
+    /// empty ones included. Both are sorted; the root is left out. No file is
+    /// opened or looked up, so this costs one read of each folder.
+    pub fn scan(&self) -> Result<(Vec<NotePath>, Vec<FolderPath>)> {
+        let mut notes = Vec::new();
         let mut seen = Vec::new();
         let mut folders = vec![String::new()];
         while let Some(folder) = folders.pop() {
@@ -120,34 +118,40 @@ impl Vault {
                     seen.push(path);
                     folders.push(relative);
                 } else if file_type.is_file() {
-                    let Ok(path) = NotePath::new(relative) else {
-                        continue;
-                    };
-                    let Some(meta) = gone_ok(item.metadata(), &item.path())? else {
-                        continue;
-                    };
-                    let modified = meta.modified().map_err(io_at(&item.path()))?;
-                    entries.push(Entry { path, modified });
+                    notes.extend(NotePath::new(relative));
                 }
             }
         }
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        notes.sort();
         seen.sort();
-        Ok((entries, seen))
+        Ok((notes, seen))
     }
 
     /// A document's text. A PDF is refused as not text, without reading it.
     pub fn read(&self, path: &NotePath) -> Result<Note> {
+        let text = self.text(path)?;
+        Ok(Note {
+            path: path.clone(),
+            revision: Revision::of(&text),
+            text,
+        })
+    }
+
+    /// [`Vault::read`] without the revision, which costs a hash of the whole text.
+    pub(crate) fn text(&self, path: &NotePath) -> Result<String> {
         if path.kind() == Kind::Pdf {
             return Err(Error::NotUtf8(path.clone()));
         }
-        let (bytes, revision) = self.bytes(path)?;
-        let text = String::from_utf8(bytes).map_err(|_| Error::NotUtf8(path.clone()))?;
-        Ok(Note {
-            path: path.clone(),
-            text,
-            revision,
-        })
+        let (file, _) = self.checked(path)?;
+        String::from_utf8(read_bytes(path, &file)?).map_err(|_| Error::NotUtf8(path.clone()))
+    }
+
+    /// What changes whenever a file is written: its inode, size and time. It does not
+    /// read the file. `None` if there is none.
+    pub fn stamp(&self, path: &NotePath) -> Option<Stamp> {
+        let (_, meta) = self.checked(path).ok()?;
+        let meta = meta?;
+        Some(Stamp(meta.ino(), meta.len(), meta.modified().ok()?))
     }
 
     /// A document's bytes as they are, for one that is not text.
@@ -227,7 +231,7 @@ impl Vault {
     /// The note's absolute path, after checking the path on disk: no folder on
     /// the way may be a symlink, and an existing note must be a regular file.
     /// Also returns the note's metadata if it exists.
-    fn checked(&self, path: &NotePath) -> Result<(PathBuf, Option<Metadata>)> {
+    pub(crate) fn checked(&self, path: &NotePath) -> Result<(PathBuf, Option<Metadata>)> {
         let absolute = self.root.join(path.as_str());
         let parts: Vec<&str> = path.as_str().split('/').collect();
         let mut current = self.root.clone();
@@ -429,7 +433,7 @@ mod tests {
             .list()
             .expect("list")
             .iter()
-            .map(|entry| entry.path.to_string())
+            .map(ToString::to_string)
             .collect()
     }
 

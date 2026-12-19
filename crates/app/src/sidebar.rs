@@ -65,6 +65,7 @@ impl Item {
 pub enum SidebarEvent {
     Publications,
     Skills,
+    Settings,
     Open(NotePath),
     /// Make a note in a folder and open it.
     CreateNote {
@@ -1047,6 +1048,10 @@ impl Render for Sidebar {
                     .child(
                         page_button("skills", "Skills", IconName::BookOpen)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Skills))),
+                    )
+                    .child(
+                        page_button("settings", "Settings", IconName::Settings)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Settings))),
                     ),
             )
     }
@@ -1403,12 +1408,8 @@ impl<'a> Groups<'a> {
                 .or_default()
                 .push(folder);
         }
-        for entry in library.notes() {
-            groups
-                .notes
-                .entry(entry.path.folder())
-                .or_default()
-                .push(&entry.path);
+        for note in library.notes() {
+            groups.notes.entry(note.folder()).or_default().push(note);
         }
         for folders in groups.folders.values_mut() {
             folders.sort_by_cached_key(|folder| by_name(folder.name(), folder.as_str()));

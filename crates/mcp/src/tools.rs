@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use neon_vault::{
-    Entry, Error as VaultError, Format, INBOX, Index, Kind, Names, NewAsset, NotePath, Outgoing,
-    Provenance, Resolution, Revision, Vault,
+    Error as VaultError, Format, INBOX, Kind, Names, NewAsset, NotePath, Outgoing, Provenance,
+    Resolution, Revision, Vault,
 };
 use serde_json::{Map, Value, json};
 
@@ -252,7 +252,7 @@ fn search(vault: &Vault, arguments: &Arguments) -> Outcome {
             "`query` is blank; give one or more words to search for".into(),
         ));
     }
-    let hits = Index::build(vault)?.search(query, args.limit()?);
+    let hits = neon_vault::search(vault, query, args.limit()?)?;
     if hits.is_empty() {
         return Ok(vec!["No notes match.".into()]);
     }
@@ -288,14 +288,20 @@ fn read(vault: &Vault, arguments: &Arguments) -> Outcome {
 
 fn links(vault: &Vault, arguments: &Arguments) -> Outcome {
     let args = Args::new(arguments, &["note"])?;
-    let path = resolve(vault, args.text("note")?)?;
-    let index = Index::build(vault)?;
-    let note = index
-        .get(&path)
-        .ok_or_else(|| Failed(format!("{path} is not readable text")))?;
-    let (linked, unresolved) = sort_links(&note.text, &index.outgoing(&path));
-    let linked_from: Vec<String> = index
-        .backlinks(&path)
+    let names = Names::new(vault.list()?);
+    let path = resolve_in(&names, args.text("note")?)?;
+    let text = match vault.read(&path) {
+        Ok(note) => note.text,
+        // It can be linked to, and has no links of its own.
+        Err(_) if path.kind() == Kind::Pdf => String::new(),
+        Err(VaultError::NotUtf8(_)) => {
+            return Err(Failed(format!("{path} is not readable text")));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let (linked, unresolved) = sort_links(&text, &names.outgoing(&path, &text));
+    let linked_from: Vec<String> = names
+        .backlinks(vault, &path)?
         .iter()
         .map(|back| format!("{}:{}: {}", back.from, back.line, back.context))
         .collect();
@@ -316,14 +322,14 @@ fn list(vault: &Vault, arguments: &Arguments) -> Outcome {
     if folder.is_empty() {
         return overview(vault);
     }
-    let (entries, folders) = vault.scan()?;
+    let (paths, folders) = vault.scan()?;
     let prefix = format!("{folder}/");
-    let notes: Vec<String> = entries
+    let notes: Vec<String> = paths
         .iter()
-        .map(|entry| entry.path.to_string())
-        .filter(|path| path.starts_with(&prefix))
+        .filter(|path| path.as_str().starts_with(&prefix))
+        .map(ToString::to_string)
         .collect();
-    let counts = note_counts(&entries);
+    let counts = note_counts(&paths);
     // Direct subfolders only, so each note is counted once, under its own folder.
     let subfolders: Vec<String> = folders
         .iter()
@@ -344,25 +350,25 @@ fn list(vault: &Vault, arguments: &Arguments) -> Outcome {
 }
 
 fn overview(vault: &Vault) -> Outcome {
+    // Empty folders come from the scan too, so they are listed with zero notes.
+    let (paths, folders) = vault.scan()?;
     let inbox: Vec<String> = vault
-        .inbox()?
+        .inbox_among(&paths)?
         .iter()
         .map(|item| match &item.provenance {
             Some(provenance) => format!("{} (by {})", item.path, provenance.agent),
             None => item.path.to_string(),
         })
         .collect();
-    // Empty folders come from the scan too, so they are listed with zero notes.
-    let (entries, folders) = vault.scan()?;
-    let counts = note_counts(&entries);
+    let counts = note_counts(&paths);
     let top: Vec<String> = folders
         .iter()
         .filter(|folder| !folder.as_str().contains('/') && folder.as_str() != INBOX)
         .map(|folder| folder_line(folder.as_str(), &counts))
         .collect();
-    let top_level = entries
+    let top_level = paths
         .iter()
-        .filter(|entry| !entry.path.as_str().contains('/'))
+        .filter(|path| !path.as_str().contains('/'))
         .count();
     let sections = [
         section("Inbox:", inbox),
@@ -375,10 +381,10 @@ fn overview(vault: &Vault) -> Outcome {
 /// How many notes lie in each folder at any depth, by the folder's path. A
 /// note counts for every folder above it, so a folder's count includes its
 /// subfolders.
-fn note_counts(entries: &[Entry]) -> HashMap<&str, usize> {
+fn note_counts(paths: &[NotePath]) -> HashMap<&str, usize> {
     let mut counts = HashMap::new();
-    for entry in entries {
-        let mut folder = entry.path.folder();
+    for path in paths {
+        let mut folder = path.folder();
         while !folder.is_empty() {
             *counts.entry(folder).or_insert(0) += 1;
             folder = folder.rsplit_once('/').map_or("", |(up, _)| up);
@@ -459,10 +465,13 @@ fn update(vault: &Vault, arguments: &Arguments) -> Outcome {
 /// The note a name, path or `[[link]]` refers to, or a message for the agent when
 /// it is missing or ambiguous.
 fn resolve(vault: &Vault, given: &str) -> Result<NotePath, Failed> {
+    resolve_in(&Names::new(vault.list()?), given)
+}
+
+fn resolve_in(names: &Names, given: &str) -> Result<NotePath, Failed> {
     let link = neon_vault::links(given).into_iter().next();
     let target = link.as_ref().map_or(given, |link| link.target.as_str());
-    let paths = vault.list()?.into_iter().map(|entry| entry.path).collect();
-    match Names::new(paths).resolve(target) {
+    match names.resolve(target) {
         Resolution::Found(path) => Ok(path),
         Resolution::Ambiguous(paths) => Err(Failed(format!(
             "{target} matches several notes: {}. Pass the path of the one you mean.",
@@ -510,9 +519,9 @@ fn sort_links(text: &str, outgoing: &[Outgoing]) -> (Vec<String>, Vec<String>) {
 
 /// Lines for the links in `path` that do not reach exactly one note.
 fn unresolved_in(vault: &Vault, path: &NotePath) -> Result<Vec<String>, Failed> {
-    let index = Index::build(vault)?;
-    let text = index.get(path).map_or("", |note| note.text.as_str());
-    Ok(sort_links(text, &index.outgoing(path)).1)
+    let names = Names::new(vault.list()?);
+    let text = vault.read(path)?.text;
+    Ok(sort_links(&text, &names.outgoing(path, &text)).1)
 }
 
 /// A titled block of lines, or `(none)` when there are none.

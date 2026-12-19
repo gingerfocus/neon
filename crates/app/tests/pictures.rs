@@ -122,6 +122,22 @@ fn main() {
         publish_bar(&mut cx, &vault, &report, signing_in, &to);
     }
     skills(&mut cx, dir.path(), folder);
+    for (mode, name) in [
+        (ThemeMode::Light, "settings"),
+        (ThemeMode::Dark, "settings-dark"),
+    ] {
+        cx.update(|cx| Theme::change(mode, None, cx));
+        let to = folder.join(format!("{name}.png"));
+        picture(
+            &mut cx,
+            &root,
+            &to,
+            None,
+            None,
+            Some(|window, cx| window.click("settings", cx)),
+        );
+    }
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
     let empty = dir.path().join("Empty");
     picture(&mut cx, &empty, &folder.join("empty.png"), None, None, None);
 }

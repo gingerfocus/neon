@@ -8,7 +8,7 @@ use gpui_kit::{
     SharedString, Task, WeakEntity, Window, component::ActiveTheme as _, div, prelude::*,
 };
 use neon_kamio::Client;
-use neon_vault::{Kind, NotePath, Revision, Vault, page};
+use neon_vault::{Kind, NotePath, Revision, Stamp, Vault, page};
 
 use crate::{
     publish::PublishBar,
@@ -29,6 +29,8 @@ pub struct Viewer {
     path: NotePath,
     /// What is shown now, or `None` if it could not be read.
     shown: Option<Revision>,
+    /// The file as it was when last read, so one that is untouched is not read again.
+    stamp: Option<Stamp>,
     page: Page,
     #[cfg(target_os = "macos")]
     view: Option<Entity<gpui_webview::WebView>>,
@@ -71,6 +73,7 @@ impl Viewer {
             .then(|| cx.new(|_| PublishBar::new(vault.clone(), path.clone(), page.clone(), kamio)));
         let mut viewer = Self {
             shown: None,
+            stamp: None,
             bar,
             vault,
             path,
@@ -141,7 +144,13 @@ impl Viewer {
     /// may use other files, so it is typeset again whatever changed.
     fn load(&mut self, cx: &mut Context<Self>) {
         if self.path.kind() != Kind::Typst {
+            // Taken before the read, so a write in between is seen the next time.
+            let stamp = self.vault.stamp(&self.path);
+            if stamp.is_some() && stamp == self.stamp {
+                return;
+            }
             let content = self.content().map_err(|error| error.to_string());
+            self.stamp = stamp.filter(|_| content.is_ok());
             return self.loaded(content, cx);
         }
         let (vault, path) = (self.vault.clone(), self.path.clone());

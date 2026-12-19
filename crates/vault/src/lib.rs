@@ -21,11 +21,11 @@ pub use arrange::Moved;
 pub use chosen::{chosen_vault, settings_file};
 pub use error::{Error, Result};
 pub use inbox::{Format, INBOX, InboxItem, NewAsset, Provenance, page};
-pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution};
+pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution, search};
 pub use link::{Link, links};
 pub use path::{FolderPath, Kind, NotePath};
 pub use published::{Address, Record as Publication};
-pub use vault::{Entry, Note, Revision, Vault};
+pub use vault::{Note, Revision, Stamp, Vault};
 
 /// The front matter at the top of a note, with the fences around it.
 pub fn front_matter(note: &str) -> Option<&str> {

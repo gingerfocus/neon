@@ -6,14 +6,14 @@
 
 mod modal;
 
-use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, time::Duration};
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
 use gpui_kit::{
-    App, ClipboardItem, Context, Edges, Entity, EventEmitter, FontWeight, HighlightStyle,
-    KeyBinding, Render, Result, Subscription, Task, TestSupportExt as _, UnderlineStyle,
-    WeakEntity, Window,
+    App, Context, Edges, Entity, EventEmitter, FontWeight, HighlightStyle, KeyBinding, Render,
+    Result, SharedString, Subscription, Task, TestSupportExt as _, UnderlineStyle, WeakEntity,
+    Window,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Sizable as _, Theme,
         button::{Button, ButtonVariants as _},
         input::{
             CompletionProvider, DefinitionProvider, Editor, EditorState, InputEvent, Rope, RopeExt,
@@ -96,6 +96,9 @@ pub struct Pane {
     block: TextDecorationCollection,
     /// What `block` shows.
     drawn_block: Option<TextDecoration>,
+    /// The selection and cursor `block` was made for. The editor also reports each
+    /// blink of its caret, and those need no copy of the text.
+    block_for: Option<(Range<usize>, usize)>,
     /// Vim keys, if they are on.
     modal: Option<Modal>,
     document: Option<Document>,
@@ -143,6 +146,11 @@ impl Pane {
             cx.observe(&library, |this, _, cx| this.relink_now(cx)),
             // A click or a drag moves the cursor too.
             cx.observe(&editor, |this, _, cx| this.draw_block(cx)),
+            // The decorations hold colours of the theme they were made in.
+            cx.observe_global::<Theme>(|this, cx| {
+                this.relink_now(cx);
+                this.redraw_block(cx);
+            }),
             keys,
         ];
         Self {
@@ -152,6 +160,7 @@ impl Pane {
             links,
             block,
             drawn_block: None,
+            block_for: None,
             modal: None,
             document: None,
             current,
@@ -233,11 +242,13 @@ impl Pane {
         match disk {
             // Also a file that was deleted or changed and is now back as it was.
             Ok(Disk::Same) => {
-                if self.blocked() {
-                    self.banner = None;
-                    if self.edited {
-                        self.schedule_autosave(cx);
-                    }
+                if !self.blocked() {
+                    self.document = Some(document);
+                    return;
+                }
+                self.banner = None;
+                if self.edited {
+                    self.schedule_autosave(cx);
                 }
             }
             Ok(Disk::Gone) => self.banner = Some(Banner::Deleted),
@@ -517,6 +528,7 @@ impl Pane {
             state.set_scroll_offset(scroll, cx);
         });
         self.edited = false;
+        self.redraw_block(cx);
         self.relink_now(cx);
     }
 
@@ -536,8 +548,8 @@ impl Pane {
         self.editor.update(cx, |state, cx| state.focus(window, cx));
     }
 
-    fn text(&self, cx: &App) -> String {
-        self.editor.read(cx).value().to_string()
+    fn text(&self, cx: &App) -> SharedString {
+        self.editor.read(cx).value()
     }
 }
 
@@ -766,32 +778,6 @@ fn heading_offset(text: &str, heading: &str) -> Option<usize> {
     None
 }
 
-/// The shell command that connects an agent. It names no vault, since the server
-/// uses the one chosen in the app. `app` is the running program: the Mac app
-/// brings its own `neon-mcp`, which is not on the `PATH`.
-fn mcp_command(app: Option<&Path>) -> String {
-    let server = app
-        .and_then(bundled_server)
-        .map_or_else(|| "neon-mcp".to_owned(), |path| shell_quote(&path));
-    format!("claude mcp add neon -- {server}")
-}
-
-fn bundled_server(app: &Path) -> Option<String> {
-    let folder = app.parent()?.to_str()?;
-    let bundle = folder.strip_suffix("/Contents/MacOS")?;
-    // Started from the disk image or a place macOS made up: the path will not last.
-    let bundle = if bundle.starts_with("/Volumes/") || bundle.contains("/AppTranslocation/") {
-        "/Applications/Neon.app"
-    } else {
-        bundle
-    };
-    Some(format!("{bundle}/Contents/MacOS/neon-mcp"))
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
 /// A button that runs `run` on the pane when clicked.
 fn pane_button(
     pane: &Entity<Pane>,
@@ -971,19 +957,10 @@ impl Pane {
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let command = mcp_command(std::env::current_exe().ok().as_deref());
-        let (muted, foreground, behind, border, mono) = {
-            let theme = cx.theme();
-            (
-                theme.muted_foreground,
-                theme.foreground,
-                theme.muted,
-                theme.border,
-                theme.mono_font_family.clone(),
-            )
-        };
-        let copied = command.clone();
+        let (muted, foreground) = (cx.theme().muted_foreground, cx.theme().foreground);
         div()
+            .id("no-note")
+            .test_support()
             .size_full()
             .flex()
             .flex_col()
@@ -1005,41 +982,8 @@ impl Pane {
             )
             .child(
                 div()
-                    .mt_8()
                     .text_size(px(12.))
-                    .child("To let an agent use your vault, run this in a terminal:"),
-            )
-            .child(
-                div()
-                    .max_w(relative(0.9))
-                    .pl(px(12.))
-                    .pr(px(6.))
-                    .py(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(behind)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono)
-                            .text_size(px(12.))
-                            .text_color(foreground)
-                            .child(command),
-                    )
-                    .child(
-                        Button::new("copy-mcp")
-                            .label("Copy")
-                            .xsmall()
-                            .ghost()
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                            }),
-                    ),
+                    .child("To let an agent use your vault, see Settings (⌘,)."),
             )
     }
 }
@@ -1063,7 +1007,13 @@ impl Render for Pane {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, fs, path::PathBuf, rc::Rc, time::Duration};
+    use std::{
+        cell::RefCell,
+        fs,
+        path::{Path, PathBuf},
+        rc::Rc,
+        time::Duration,
+    };
 
     use gpui_kit::{
         AnyWindowHandle, Subscription, TestAppContext, WindowHandle, base::Root,
@@ -1161,7 +1111,8 @@ mod tests {
         }
 
         fn text(&self, cx: &mut TestAppContext) -> String {
-            self.pane.read_with(cx, |pane, cx| pane.text(cx))
+            self.pane
+                .read_with(cx, |pane, cx| pane.text(cx).to_string())
         }
 
         fn edited(&self, cx: &mut TestAppContext) -> bool {
@@ -1332,9 +1283,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn no_note_shows_the_empty_state_with_the_connect_command(cx: &mut TestAppContext) {
+    fn no_note_shows_the_empty_state(cx: &mut TestAppContext) {
         let fixture = setup(cx, &[]);
-        assert!(fixture.shows(cx, "copy-mcp"));
+        assert!(fixture.shows(cx, "no-note"));
         assert!(!fixture.shows(cx, "note-text"));
     }
 
@@ -1485,7 +1436,7 @@ mod tests {
             fixture.pane.read_with(cx, |pane, _| pane.path().cloned()),
             None
         );
-        assert!(fixture.shows(cx, "copy-mcp"));
+        assert!(fixture.shows(cx, "no-note"));
     }
 
     #[gpui_kit::test]
@@ -1662,27 +1613,6 @@ mod tests {
         assert_eq!(heading_offset(text, "notes"), Some(7));
         assert_eq!(heading_offset(text, "Missing"), None);
         assert_eq!(heading_offset("text Notes", "Notes"), None);
-    }
-
-    #[test]
-    fn the_command_names_the_server_that_came_with_the_app() {
-        assert_eq!(mcp_command(None), "claude mcp add neon -- neon-mcp");
-        assert_eq!(
-            mcp_command(Some(Path::new("/My Apps/Neon.app/Contents/MacOS/neon"))),
-            "claude mcp add neon -- '/My Apps/Neon.app/Contents/MacOS/neon-mcp'"
-        );
-        assert_eq!(shell_quote("it's"), r"'it'\''s'");
-        let server = |app: &str| bundled_server(Path::new(app));
-        let installed = "/Applications/Neon.app/Contents/MacOS/neon-mcp";
-        assert_eq!(server("/usr/local/bin/neon"), None);
-        assert_eq!(
-            server("/Volumes/Neon/Neon.app/Contents/MacOS/neon").as_deref(),
-            Some(installed)
-        );
-        assert_eq!(
-            server("/Users/me/My Apps/Neon.app/Contents/MacOS/neon").as_deref(),
-            Some("/Users/me/My Apps/Neon.app/Contents/MacOS/neon-mcp")
-        );
     }
 
     /// Presses keys written as `cw`, with special ones as `<escape>`.

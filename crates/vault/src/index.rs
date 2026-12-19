@@ -2,13 +2,12 @@ use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use crate::{Error, Kind, Link, Note, NotePath, Result, Revision, Vault, html, inbox::note_links};
 
-/// Every note's text and links, read at one moment.
+/// Every note's text, read at one moment. It holds the whole vault, so it is for a
+/// move, which needs that; [`search`] and [`Names::backlinks`] read a note at a time.
 pub struct Index {
     /// Sorted by path.
     notes: Vec<Note>,
     names: Names,
-    /// Resolved links into each note, by path then line.
-    incoming: HashMap<NotePath, Vec<Backlink>>,
 }
 
 /// The paths in a vault, for resolving links without reading any note.
@@ -69,16 +68,16 @@ impl Index {
     /// as a document without text, so it is found by its name and can be linked to.
     pub fn build(vault: &Vault) -> Result<Self> {
         let mut notes = Vec::new();
-        for entry in vault.list()? {
-            if entry.path.kind() == Kind::Pdf {
+        for path in vault.list()? {
+            if path.kind() == Kind::Pdf {
                 notes.push(Note {
-                    path: entry.path,
+                    path,
                     text: String::new(),
                     revision: Revision::of(""),
                 });
                 continue;
             }
-            match vault.read(&entry.path) {
+            match vault.read(&path) {
                 Ok(note) => notes.push(note),
                 // A file may vanish or be replaced between listing and reading.
                 Err(Error::NotUtf8(_) | Error::NotFound(_)) => {}
@@ -91,39 +90,7 @@ impl Index {
     pub fn from_notes(mut notes: Vec<Note>) -> Self {
         notes.sort_by(|a, b| a.path.cmp(&b.path));
         let names = Names::new(notes.iter().map(|note| note.path.clone()).collect());
-        let mut index = Self {
-            notes,
-            names,
-            incoming: HashMap::new(),
-        };
-        let mut incoming: HashMap<NotePath, Vec<Backlink>> = HashMap::new();
-        for note in &index.notes {
-            for found in placed_links(note) {
-                if found.link.target.is_empty() {
-                    continue;
-                }
-                let Resolution::Found(to) = index.resolve(&found.link.target) else {
-                    continue;
-                };
-                if to == note.path {
-                    continue;
-                }
-                let list = incoming.entry(to).or_default();
-                if list
-                    .last()
-                    .is_some_and(|last| last.from == note.path && last.line == found.line)
-                {
-                    continue;
-                }
-                list.push(Backlink {
-                    from: note.path.clone(),
-                    line: found.line,
-                    context: excerpt(found.text, found.within),
-                });
-            }
-        }
-        index.incoming = incoming;
-        index
+        Self { notes, names }
     }
 
     /// All notes, sorted by path.
@@ -146,88 +113,105 @@ impl Index {
 
     /// The note's links in order. Empty if the note is not in the index.
     pub fn outgoing(&self, path: &NotePath) -> Vec<Outgoing> {
-        let Some(note) = self.get(path) else {
-            return Vec::new();
-        };
-        placed_links(note)
-            .into_iter()
-            .map(|found| {
-                let resolution = if found.link.target.is_empty() {
-                    Resolution::Found(path.clone())
-                } else {
-                    self.resolve(&found.link.target)
-                };
-                Outgoing {
-                    link: found.link,
-                    line: found.line,
-                    resolution,
-                }
-            })
-            .collect()
+        self.get(path)
+            .map(|note| self.names.outgoing(path, &note.text))
+            .unwrap_or_default()
     }
 
     /// Links from other notes that resolve to this one, by path then line.
     /// Ambiguous links count for none of their candidates.
     pub fn backlinks(&self, path: &NotePath) -> Vec<Backlink> {
-        self.incoming.get(path).cloned().unwrap_or_default()
-    }
-
-    /// Case-insensitive search for notes containing every word of `query`, in
-    /// their name or text. Notes whose name holds every word come first, then
-    /// by path. Each note gives one hit, at its first line with any of the
-    /// words. A blank query finds nothing.
-    pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
-        let (folded, _) = fold(query);
-        let words: Vec<&str> = folded.split_whitespace().collect();
-        if words.is_empty() {
-            return Vec::new();
-        }
-        let mut hits = Vec::new();
+        let mut found = Vec::new();
         for note in &self.notes {
-            let name = fold(note.path.name()).0;
-            let text = searchable(note);
-            let mut seen: Vec<bool> = words.iter().map(|word| name.contains(word)).collect();
-            let name_holds_all = seen.iter().all(|&s| s);
-
-            // The first line with a word, and where its earliest word starts.
-            let mut first = None;
-            for (number, line) in text.lines().enumerate() {
-                let (lower, origin) = fold(line);
-                let mut earliest: Option<(usize, usize)> = None;
-                for (word, done) in words.iter().zip(&mut seen) {
-                    if let Some(at) = lower.find(word) {
-                        *done = true;
-                        if earliest.is_none_or(|(best, _)| at < best) {
-                            earliest = Some((at, word.len()));
-                        }
-                    }
-                }
-                if let Some((at, len)) = earliest.filter(|_| first.is_none()) {
-                    first = Some((number + 1, line, span(line, &origin, at, len)));
-                }
-            }
-            if !seen.iter().all(|&s| s) {
-                continue;
-            }
-
-            let (line, context) = match first {
-                Some((number, line, focus)) => (Some(number), trimmed_excerpt(line, focus)),
-                None => (None, note.path.name().to_owned()),
-            };
-            hits.push((
-                name_holds_all,
-                Hit {
-                    path: note.path.clone(),
-                    line,
-                    context,
-                },
-            ));
+            self.names
+                .add_backlinks(path, &note.path, &note.text, &mut found);
         }
-        hits.sort_by(|(a_name, a), (b_name, b)| {
-            b_name.cmp(a_name).then_with(|| a.path.cmp(&b.path))
-        });
-        hits.into_iter().take(limit).map(|(_, hit)| hit).collect()
+        found
     }
+
+    /// [`search`] in the notes as they were read.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
+        let query = lower(query);
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let hits = self
+            .notes
+            .iter()
+            .filter_map(|note| find(&note.path, &note.text, &words));
+        ranked(hits.collect(), limit)
+    }
+}
+
+/// Case-insensitive search for notes containing every word of `query`, in
+/// their name or text. Notes whose name holds every word come first, then
+/// by path. Each note gives one hit, at its first line with any of the
+/// words. A blank query finds nothing. Only one note is in memory at a time.
+pub fn search(vault: &Vault, query: &str, limit: usize) -> Result<Vec<Hit>> {
+    let query = lower(query);
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::new();
+    for path in vault.list()? {
+        if let Some(text) = readable(vault, &path)? {
+            hits.extend(find(&path, &text, &words));
+        }
+    }
+    Ok(ranked(hits, limit))
+}
+
+/// A note's text, empty for a PDF. `None` for one that is not UTF-8, or that
+/// vanished after it was listed.
+fn readable(vault: &Vault, path: &NotePath) -> Result<Option<String>> {
+    if path.kind() == Kind::Pdf {
+        return Ok(Some(String::new()));
+    }
+    match vault.text(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(Error::NotUtf8(_) | Error::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The hit in one note if it holds every word, and whether its name does.
+fn find(path: &NotePath, text: &str, words: &[&str]) -> Option<(bool, Hit)> {
+    if words.is_empty() {
+        return None;
+    }
+    let name = lower(path.name());
+    let text = searchable(path, text);
+    // Words hold no spaces, so one that is in the text is in one of its lines.
+    let whole = lower(&text);
+    if !words
+        .iter()
+        .all(|word| name.contains(word) || whole.contains(word))
+    {
+        return None;
+    }
+    // The first line with a word, and where its earliest word starts.
+    let first = text.lines().enumerate().find_map(|(number, line)| {
+        let (lower, origin) = fold(line);
+        let (at, len) = words
+            .iter()
+            .filter_map(|word| Some((lower.find(word)?, word.len())))
+            .min_by_key(|&(at, _)| at)?;
+        Some((number + 1, line, span(line, &origin, at, len)))
+    });
+    let (line, context) = match first {
+        Some((number, line, focus)) => (Some(number), trimmed_excerpt(line, focus)),
+        None => (None, path.name().to_owned()),
+    };
+    let hit = Hit {
+        path: path.clone(),
+        line,
+        context,
+    };
+    Some((words.iter().all(|word| name.contains(word)), hit))
+}
+
+fn ranked(mut hits: Vec<(bool, Hit)>, limit: usize) -> Vec<Hit> {
+    hits.sort_by(|(a_name, a), (b_name, b)| b_name.cmp(a_name).then_with(|| a.path.cmp(&b.path)));
+    hits.into_iter().take(limit).map(|(_, hit)| hit).collect()
 }
 
 impl Names {
@@ -279,6 +263,57 @@ impl Names {
         }
     }
 
+    /// The links in a note's `text`, in order.
+    pub fn outgoing(&self, path: &NotePath, text: &str) -> Vec<Outgoing> {
+        placed_links(path, text)
+            .into_iter()
+            .map(|found| {
+                let resolution = if found.link.target.is_empty() {
+                    Resolution::Found(path.clone())
+                } else {
+                    self.resolve(&found.link.target)
+                };
+                Outgoing {
+                    link: found.link,
+                    line: found.line,
+                    resolution,
+                }
+            })
+            .collect()
+    }
+
+    /// [`Index::backlinks`], reading one note of the vault at a time.
+    pub fn backlinks(&self, vault: &Vault, to: &NotePath) -> Result<Vec<Backlink>> {
+        let mut found = Vec::new();
+        for from in &self.paths {
+            if let Some(text) = readable(vault, from)? {
+                self.add_backlinks(to, from, &text, &mut found);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Adds the links in one note that lead to `to`, one for each line.
+    fn add_backlinks(&self, to: &NotePath, from: &NotePath, text: &str, all: &mut Vec<Backlink>) {
+        if from == to || !text.contains("[[") {
+            return;
+        }
+        let mut last = None;
+        for found in placed_links(from, text) {
+            if last == Some(found.line)
+                || !matches!(self.resolve(&found.link.target), Resolution::Found(path) if path == *to)
+            {
+                continue;
+            }
+            last = Some(found.line);
+            all.push(Backlink {
+                from: from.clone(),
+                line: found.line,
+                context: excerpt(found.text, found.within),
+            });
+        }
+    }
+
     /// Chooses among notes that match a target. Several matches are resolved
     /// only by a single one that matches the target's case exactly.
     fn pick(&self, found: &[usize], exact: impl Fn(&str) -> bool) -> Resolution {
@@ -308,9 +343,8 @@ struct Placed<'a> {
     link: Link,
 }
 
-fn placed_links(note: &Note) -> Vec<Placed<'_>> {
-    let text = note.text.as_str();
-    let mut found = note_links(note).into_iter().peekable();
+fn placed_links<'a>(path: &NotePath, text: &'a str) -> Vec<Placed<'a>> {
+    let mut found = note_links(path, text).into_iter().peekable();
     let mut placed = Vec::new();
     let mut start = 0;
     for (number, line) in text.split('\n').enumerate() {
@@ -334,11 +368,11 @@ fn placed_links(note: &Note) -> Vec<Placed<'_>> {
 
 /// The text search looks at: a page's readable text, so markup and script are not
 /// matched. Its line numbers are still those of the file.
-fn searchable(note: &Note) -> Cow<'_, str> {
-    if note.path.is_html() {
-        Cow::Owned(html::readable(&note.text))
+fn searchable<'a>(path: &NotePath, text: &'a str) -> Cow<'a, str> {
+    if path.is_html() {
+        Cow::Owned(html::readable(text))
     } else {
-        Cow::Borrowed(&note.text)
+        Cow::Borrowed(text)
     }
 }
 
@@ -365,6 +399,14 @@ fn drop_md(text: &str) -> &str {
 fn is_suffix(base: &str, typed: &str) -> bool {
     base.strip_suffix(typed)
         .is_some_and(|head| head.is_empty() || head.ends_with('/'))
+}
+
+/// `text` lowercased one character at a time, as [`fold`] does.
+fn lower(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 /// `text` lowercased, and for each byte of the result, the byte where the

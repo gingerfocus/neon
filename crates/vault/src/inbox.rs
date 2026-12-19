@@ -1,11 +1,19 @@
-use std::{collections::HashSet, time::SystemTime};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{BufReader, ErrorKind},
+    time::SystemTime,
+};
 
 use jiff::Timestamp;
 
-use crate::{Error, Kind, Link, Note, NotePath, Result, Revision, Vault, front_matter, links};
+use crate::{
+    Error, Kind, Link, Note, NotePath, Result, Revision, Vault, front_matter, links, vault::io_at,
+};
 
 /// The folder where agents' work arrives.
 pub const INBOX: &str = "Inbox";
+const INBOX_PREFIX: &str = "Inbox/";
 
 /// Longest file stem, in bytes, that a title may become.
 const MAX_NAME: usize = 120;
@@ -129,7 +137,7 @@ impl Vault {
         let taken: HashSet<String> = self
             .list()?
             .iter()
-            .map(|entry| entry.path.name().to_lowercase())
+            .map(|path| path.name().to_lowercase())
             .collect();
         let mut number = 1;
         loop {
@@ -189,30 +197,59 @@ impl Vault {
 
     /// The notes directly or deeper in `Inbox/`, newest first.
     pub fn inbox(&self) -> Result<Vec<InboxItem>> {
-        let prefix = format!("{INBOX}/");
+        self.inbox_among(&self.list()?)
+    }
+
+    /// [`Vault::inbox`] for a caller that has listed the notes already.
+    pub fn inbox_among(&self, notes: &[NotePath]) -> Result<Vec<InboxItem>> {
         let mut items = Vec::new();
-        for entry in self.list()? {
-            if !entry.path.as_str().starts_with(&prefix) {
+        for path in notes {
+            if !path.as_str().starts_with(INBOX_PREFIX) {
                 continue;
             }
-            let provenance = match self.read(&entry.path) {
-                Ok(note) => Provenance::of_note(&note),
-                Err(Error::NotUtf8(_)) => None,
-                Err(Error::NotFound(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            let arrived = provenance
-                .as_ref()
-                .and_then(|known| known.published)
-                .unwrap_or(entry.modified);
-            items.push(InboxItem {
-                path: entry.path,
-                arrived,
-                provenance,
-            });
+            // One that vanished since the listing is left out.
+            items.extend(self.inbox_item(path)?);
         }
         items.sort_by(|a, b| b.arrived.cmp(&a.arrived).then_with(|| a.path.cmp(&b.path)));
         Ok(items)
+    }
+}
+
+impl Vault {
+    /// Reads only the top of the file: a page in the inbox can be megabytes long.
+    fn inbox_item(&self, path: &NotePath) -> Result<Option<InboxItem>> {
+        let (file, Some(meta)) = self.checked(path)? else {
+            return Ok(None);
+        };
+        let markers = match path.kind() {
+            Kind::Markdown => Some(front_matter::FRONT),
+            Kind::Html => Some(front_matter::HTML),
+            Kind::Typst => Some(front_matter::TYPST),
+            Kind::Pdf => None,
+        };
+        let provenance = match markers {
+            None => None,
+            Some(markers) => {
+                let head = File::open(&file)
+                    .and_then(|open| front_matter::head(BufReader::new(open), markers));
+                match head {
+                    Ok(head) => String::from_utf8(head)
+                        .ok()
+                        .and_then(|head| Provenance::parse(provenance_block(path, &head)?)),
+                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(io_at(&file)(error)),
+                }
+            }
+        };
+        let arrived = match provenance.as_ref().and_then(|known| known.published) {
+            Some(published) => published,
+            None => meta.modified().map_err(io_at(&file))?,
+        };
+        Ok(Some(InboxItem {
+            path: path.clone(),
+            arrived,
+            provenance,
+        }))
     }
 }
 
@@ -221,11 +258,11 @@ impl Vault {
 /// Pages and Typst are code as much as text, where `[[1,2]]` is not a link, so
 /// only the links in an asset's comment count: its sources. Their targets
 /// are unescaped, but their ranges stay in the raw text, which is what an edit splices.
-pub(crate) fn note_links(note: &Note) -> Vec<Link> {
-    if note.path.kind() == Kind::Markdown {
-        return links(&note.text);
+pub(crate) fn note_links(path: &NotePath, text: &str) -> Vec<Link> {
+    if path.kind() == Kind::Markdown {
+        return links(text);
     }
-    let Some(block) = provenance_block(&note.path, &note.text) else {
+    let Some(block) = provenance_block(path, text) else {
         return Vec::new();
     };
     links(block)
@@ -806,8 +843,8 @@ mod tests {
         let items = vault.inbox().expect("inbox");
         assert_eq!(items.len(), 1);
         assert!(items[0].provenance.is_none());
-        let modified = vault.list().expect("list")[0].modified;
-        assert_eq!(items[0].arrived, modified);
+        let meta = fs::metadata(dir.path().join("Inbox/hand.md")).expect("metadata");
+        assert_eq!(items[0].arrived, meta.modified().expect("modified"));
     }
 
     #[test]
@@ -819,6 +856,27 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, note("Inbox/binary.md"));
         assert!(items[0].provenance.is_none());
+    }
+
+    #[test]
+    fn inbox_reads_the_top_of_a_page_and_not_its_body() {
+        let (dir, vault) = open();
+        let top = "neon: asset\nagent: Claude\npublished: 2026-01-02T03:04:05Z\n";
+        // Bytes that are not text would fail a read of the whole file.
+        let mut page = format!("<!--\n{top}-->\n<html>").into_bytes();
+        page.extend([0xff; 64]);
+        fs::create_dir_all(dir.path().join("Inbox")).expect("inbox");
+        fs::write(dir.path().join("Inbox/page.html"), page).expect("write");
+        // Nothing closes this block, so it is not provenance.
+        write(&dir, "Inbox/open.md", &format!("---\n{top}"));
+        let items = vault.inbox().expect("inbox");
+        let agent = |path: &str| {
+            let item = items.iter().find(|item| item.path == note(path));
+            let known = item.expect("listed").provenance.as_ref();
+            known.map(|known| known.agent.clone())
+        };
+        assert_eq!(agent("Inbox/page.html").as_deref(), Some("Claude"));
+        assert_eq!(agent("Inbox/open.md"), None);
     }
 
     #[test]
@@ -873,7 +931,10 @@ mod tests {
         let known = Provenance::of_note(&note).expect("provenance");
         assert_eq!(known.agent, "Cla*/ude");
         assert_eq!(known.sources, ["Two */ bodies"]);
-        let targets: Vec<_> = note_links(&note).into_iter().map(|l| l.target).collect();
+        let targets: Vec<_> = note_links(&note.path, &note.text)
+            .into_iter()
+            .map(|l| l.target)
+            .collect();
         assert_eq!(targets, ["Two */ bodies"]);
 
         vault.update_asset(&path, "new", &revision).expect("update");
@@ -1043,13 +1104,14 @@ mod tests {
             .publish(&html_asset("Links", DOCUMENT))
             .expect("publish");
         write(&dir, "Inbox/Bare.html", DOCUMENT);
-        let links: Vec<String> = note_links(&vault.read(&path).expect("read"))
+        let read = vault.read(&path).expect("read");
+        let links: Vec<String> = note_links(&read.path, &read.text)
             .into_iter()
             .map(|link| link.target)
             .collect();
         assert_eq!(links, ["Orbits"]);
         let plain = vault.read(&note("Inbox/Bare.html")).expect("read");
-        assert!(note_links(&plain).is_empty());
+        assert!(note_links(&plain.path, &plain.text).is_empty());
     }
 
     #[test]
@@ -1062,7 +1124,7 @@ mod tests {
             })
             .expect("publish");
         let note = vault.read(&path).expect("read");
-        let links = note_links(&note);
+        let links = note_links(&note.path, &note.text);
         assert_eq!(links[0].target, "a>b");
         assert!(note.text.contains("\"[[a\\u003eb]]\""));
     }

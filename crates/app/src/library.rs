@@ -3,8 +3,7 @@
 use std::{collections::HashMap, fs, io, ops::Range, path::Path};
 
 use neon_vault::{
-    Entry, Error, FolderPath, INBOX, InboxItem, Kind, Names, NotePath, Resolution, Result, Vault,
-    links,
+    Error, FolderPath, INBOX, InboxItem, Kind, Names, NotePath, Resolution, Result, Vault, links,
 };
 
 /// The open vault and what was last read from it.
@@ -16,10 +15,9 @@ pub struct Library {
 /// The vault's contents at one moment, without the notes' text.
 pub struct Contents {
     inbox: Vec<InboxItem>,
-    /// Notes outside the inbox, sorted by path.
-    notes: Vec<Entry>,
     /// Folders outside the inbox, empty ones included, sorted by path.
     folders: Vec<FolderPath>,
+    /// Every note, in the inbox or not.
     names: Names,
 }
 
@@ -61,8 +59,10 @@ impl Library {
     }
 
     /// Notes outside the inbox, sorted by path.
-    pub fn notes(&self) -> &[Entry] {
-        &self.contents.notes
+    pub fn notes(&self) -> impl Iterator<Item = &NotePath> {
+        let inbox = FolderPath::new(INBOX).unwrap_or_default();
+        let all = self.contents.names.paths().iter();
+        all.filter(move |path| !inbox.holds(path.as_str()))
     }
 
     /// Folders outside the inbox, empty ones included, sorted by path.
@@ -80,7 +80,6 @@ impl Library {
     pub fn replace(&mut self, fresh: Contents) -> bool {
         let old = &self.contents;
         let changed = fresh.inbox != old.inbox
-            || fresh.notes != old.notes
             || fresh.folders != old.folders
             || fresh.names.paths() != old.names.paths();
         self.contents = fresh;
@@ -132,20 +131,15 @@ fn ensure_folder(vault: &Vault, name: &str) -> Result<()> {
 
 impl Contents {
     pub fn read(vault: &Vault) -> Result<Self> {
-        let (entries, folders) = vault.scan()?;
+        let (notes, folders) = vault.scan()?;
         let inbox = FolderPath::new(INBOX)?;
         Ok(Self {
-            inbox: vault.inbox()?,
-            notes: entries
-                .iter()
-                .filter(|entry| !inbox.holds(entry.path.as_str()))
-                .cloned()
-                .collect(),
+            inbox: vault.inbox_among(&notes)?,
             folders: folders
                 .into_iter()
                 .filter(|folder| !inbox.holds(folder.as_str()))
                 .collect(),
-            names: Names::new(entries.into_iter().map(|entry| entry.path).collect()),
+            names: Names::new(notes),
         })
     }
 }
@@ -503,7 +497,7 @@ mod tests {
         }
         fs::create_dir(dir.path().join("Empty")).unwrap();
         let library = Library::open(dir.path()).unwrap();
-        let notes: Vec<&str> = library.notes().iter().map(|e| e.path.as_str()).collect();
+        let notes: Vec<&str> = library.notes().map(NotePath::as_str).collect();
         assert_eq!(notes, ["A/B/y.md", "Inboxes/x.md", "Loose.md"]);
         let folders: Vec<&str> = library.folders().iter().map(FolderPath::as_str).collect();
         assert_eq!(folders, ["A", "A/B", "Empty", "Inboxes"]);
@@ -518,7 +512,10 @@ mod tests {
 
         fs::write(dir.path().join("New.md"), "text").unwrap();
         assert!(library.refresh().unwrap());
-        assert!(library.notes().iter().any(|e| e.path.as_str() == "New.md"));
+        assert!(library.notes().any(|note| note.as_str() == "New.md"));
+        assert!(!library.refresh().unwrap());
+        // New text in a note changes nothing that is listed.
+        fs::write(dir.path().join("New.md"), "other text").unwrap();
         assert!(!library.refresh().unwrap());
     }
 
