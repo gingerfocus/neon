@@ -21,6 +21,7 @@ use gpui_kit::{
     prelude::*,
     px, size,
 };
+use neon_kamio::Client;
 use neon_vault::{Error, FolderPath, NotePath};
 use notify::RecommendedWatcher;
 
@@ -309,10 +310,16 @@ impl Workspace {
         };
         let vault = self.library.read(cx).vault().clone();
         let main = (window.window_handle(), cx.weak_entity());
+        // Tests must not find the user's account.
+        let kamio = if cfg!(test) {
+            None
+        } else {
+            Client::from_environment()
+        };
         let path = path.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
-            cx.new(|cx| Viewer::new(vault, path, main, window, cx))
+            cx.new(|cx| Viewer::new(vault, path, main, kamio, window, cx))
         });
         cx.spawn_in(window, async move |this, cx| {
             let opened = opening.await;
@@ -422,9 +429,9 @@ impl Workspace {
                 .update(cx, |pane, cx| pane.moved((*to).clone(), cx));
             self.reveal = true;
         }
-        self.for_viewers(cx, |viewer, window, _| {
+        self.for_viewers(cx, |viewer, window, cx| {
             if let Some(to) = paths.get(viewer.path()) {
-                viewer.moved((*to).clone(), window);
+                viewer.moved((*to).clone(), window, cx);
             }
         });
         if !moved.not_relinked.is_empty() {
@@ -489,6 +496,8 @@ impl Workspace {
         if let Err(error) = (self.trash)(&self.file(item, cx)) {
             return notice(format!("Could not delete it: {error}"), window, cx);
         }
+        // Only matters if a new page takes the same path, so a failure is not shown.
+        let _ = self.library.read(cx).vault().pages_deleted(deletes);
         self.for_viewers(cx, |viewer, window, cx| {
             if deletes(viewer.path()) {
                 viewer.close(window, cx);

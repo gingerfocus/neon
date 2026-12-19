@@ -7,9 +7,11 @@ use gpui_kit::{
     AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, PromptLevel, Render,
     SharedString, Task, WeakEntity, Window, component::ActiveTheme as _, div, prelude::*,
 };
+use neon_kamio::Client;
 use neon_vault::{NotePath, Revision, Vault, page};
 
 use crate::{
+    publish::PublishBar,
     web::{self, Page},
     workspace::{Minimize, Quit, Workspace},
 };
@@ -31,6 +33,7 @@ pub struct Viewer {
     #[cfg(target_os = "macos")]
     view: Option<Entity<gpui_webview::WebView>>,
     problem: Option<SharedString>,
+    bar: Entity<PublishBar>,
     /// The window to ask about quitting, since it may hold unsaved text.
     main: (AnyWindowHandle, WeakEntity<Workspace>),
     focus: FocusHandle,
@@ -42,6 +45,7 @@ impl Viewer {
         vault: Vault,
         path: NotePath,
         main: (AnyWindowHandle, WeakEntity<Workspace>),
+        kamio: Option<Client>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -58,11 +62,13 @@ impl Viewer {
                 while asked.try_recv().is_ok() {}
             }
         });
+        let page = Page::new("");
         let mut viewer = Self {
+            shown: None,
+            bar: cx.new(|_| PublishBar::new(vault.clone(), path.clone(), page.clone(), kamio)),
             vault,
             path,
-            shown: None,
-            page: Page::new(""),
+            page,
             #[cfg(target_os = "macos")]
             view: None,
             problem: None,
@@ -77,6 +83,7 @@ impl Viewer {
                 .is_err()
         });
         viewer.read();
+        viewer.bar.update(cx, PublishBar::refresh);
         viewer.show(links, window, cx);
         viewer.focus.focus(window, cx);
         viewer
@@ -104,14 +111,17 @@ impl Viewer {
     }
 
     /// Follows the file to a new place.
-    pub fn moved(&mut self, path: NotePath, window: &mut Window) {
+    pub fn moved(&mut self, path: NotePath, window: &mut Window, cx: &mut Context<Self>) {
         window.set_window_title(path.name());
+        self.bar.update(cx, |bar, _| bar.moved(path.clone()));
         self.path = path;
     }
 
     /// Shows the file again if it changed. One that is gone stays on screen.
     pub fn check_disk(&mut self, cx: &mut Context<Self>) {
         if self.read() {
+            // Its text may be newer than what is on Kamio.
+            self.bar.update(cx, PublishBar::refresh);
             #[cfg(target_os = "macos")]
             if let Some(view) = &self.view
                 && let Err(error) = view.read(cx).raw().reload()
@@ -230,6 +240,7 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::quit))
             .bg(theme.background)
             .text_color(theme.foreground)
+            .children(self.shown.is_some().then(|| self.bar.clone()))
             .children(
                 self.problem
                     .clone()

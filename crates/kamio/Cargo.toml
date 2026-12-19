@@ -1,0 +1,19 @@
+[package]
+name = "neon-kamio"
+description = "Publishes a web page to a Kamio account"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+# The system's TLS, so nothing more is built in.
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+
+[dev-dependencies]
+tempfile.workspace = true
