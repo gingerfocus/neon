@@ -1,4 +1,4 @@
-//! Shows one web page with the system's web view.
+//! Shows one web page or PDF with the system's web view.
 //!
 //! Pages come from agents, so they get the same sandbox as on Kamio: their own
 //! scripts and styles run, but they can load nothing and store nothing, and they
@@ -21,24 +21,59 @@ const POLICY: &str = "sandbox allow-scripts; default-src 'none'; \
 const NO_WEBRTC: &str = "for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) \
     Object.defineProperty(window, name, { value: undefined });";
 
-/// The text being shown. WebKit asks for it at each load.
+/// What a window shows.
 #[derive(Clone)]
-pub struct Page(Arc<Mutex<Arc<str>>>);
+pub enum Content {
+    Html(Arc<str>),
+    Pdf(Arc<[u8]>),
+}
+
+impl Content {
+    #[cfg(target_os = "macos")]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Html(text) => text.as_bytes(),
+            Self::Pdf(bytes) => bytes,
+        }
+    }
+
+    /// The content type and the policy. WebKit draws a PDF with a view of its own,
+    /// which a sandbox blocks. That view runs no page scripts and loads nothing.
+    #[cfg(target_os = "macos")]
+    fn headers(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Html(_) => ("text/html; charset=utf-8", POLICY),
+            Self::Pdf(_) => ("application/pdf", "default-src 'none'"),
+        }
+    }
+}
+
+/// The content being shown. WebKit asks for it at each load.
+#[derive(Clone)]
+pub struct Page(Arc<Mutex<Content>>);
 
 impl Page {
     pub fn new(html: &str) -> Self {
-        Self(Arc::new(Mutex::new(html.into())))
+        Self(Arc::new(Mutex::new(Content::Html(html.into()))))
     }
 
-    pub fn replace(&self, html: &str) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = html.into();
+    pub fn replace(&self, content: Content) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = content;
     }
 
-    pub fn text(&self) -> Arc<str> {
+    pub fn content(&self) -> Content {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The page's HTML. Empty for a PDF.
+    pub fn text(&self) -> Arc<str> {
+        match self.content() {
+            Content::Html(text) => text,
+            Content::Pdf(_) => "".into(),
+        }
     }
 }
 
@@ -73,11 +108,13 @@ pub fn view(
         .with_hotkeys_zoom(true)
         .with_initialization_script(NO_WEBRTC)
         .with_custom_protocol("neon-page".into(), move |_, _| {
-            let mut response = Response::new(page.text().as_bytes().to_vec().into());
+            let content = page.content();
+            let (media, policy) = content.headers();
+            let mut response = Response::new(content.bytes().to_vec().into());
             let headers = response.headers_mut();
             for (name, value) in [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CONTENT_SECURITY_POLICY, POLICY),
+                (header::CONTENT_TYPE, media),
+                (header::CONTENT_SECURITY_POLICY, policy),
                 (header::CACHE_CONTROL, "no-store"),
             ] {
                 headers.insert(name, header::HeaderValue::from_static(value));

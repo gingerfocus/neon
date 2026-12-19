@@ -362,6 +362,7 @@ pub(crate) mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext, base::Root, test::TestWindowExt as _};
 
     use super::*;
+    use crate::web::Content;
 
     /// A Kamio that gives each request the next reply, and returns what it was asked.
     pub(crate) fn kamio(replies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
@@ -467,7 +468,7 @@ pub(crate) mod tests {
             window.render_frame(cx);
             assert!(window.try_find("publish").is_none());
             bar.update(cx, |bar, cx| {
-                bar.page.replace("<html>two");
+                bar.page.replace(Content::Html("<html>two".into()));
                 bar.refresh(cx);
             });
             window.render_frame(cx);

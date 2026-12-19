@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
-use crate::{Error, Link, Note, NotePath, Result, Vault, html, inbox::note_links};
+use crate::{Error, Kind, Link, Note, NotePath, Result, Revision, Vault, html, inbox::note_links};
 
 /// Every note's text and links, read at one moment.
 pub struct Index {
@@ -65,10 +65,19 @@ const BEFORE: usize = 60;
 const AFTER: usize = 60;
 
 impl Index {
-    /// Reads the whole vault. Notes that are not UTF-8 are left out.
+    /// Reads the whole vault. Notes that are not UTF-8 are left out. A PDF counts
+    /// as a document without text, so it is found by its name and can be linked to.
     pub fn build(vault: &Vault) -> Result<Self> {
         let mut notes = Vec::new();
         for entry in vault.list()? {
+            if entry.path.kind() == Kind::Pdf {
+                notes.push(Note {
+                    path: entry.path,
+                    text: String::new(),
+                    revision: Revision::of(""),
+                });
+                continue;
+            }
             match vault.read(&entry.path) {
                 Ok(note) => notes.push(note),
                 // A file may vanish or be replaced between listing and reading.

@@ -6,7 +6,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug)]
 pub enum Error {
-    /// Not a vault-relative path to a visible `.md` file.
+    /// Not a vault-relative path to a visible document.
     InvalidPath(String),
     NotFound(NotePath),
     /// A note already exists where one was to be created or moved.

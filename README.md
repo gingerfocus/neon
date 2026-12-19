@@ -96,7 +96,14 @@ is still online. **Missing on Kamio** means none of the saved addresses appear
 in this account. **Refresh** checks again, including uploads made outside Neon.
 Removing an upload leaves local files intact. Another copy may keep the URL live.
 
-Web pages need a Mac for now.
+Web pages and PDFs need a Mac for now.
+
+## PDFs
+
+PDFs in the vault are listed with the notes. One opens in a window like a web page's,
+where WebKit draws it. Link to it as `[[Paper.pdf]]`; moving or renaming it in Neon
+keeps those links working. Search and agents find a PDF by its name only: Neon does
+not read the text inside, and gives an agent the file's path instead.
 
 ## Folders
 
