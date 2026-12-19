@@ -26,3 +26,8 @@ pub use link::{Link, links};
 pub use path::{FolderPath, NotePath};
 pub use published::{Address, Record as Publication};
 pub use vault::{Entry, Note, Revision, Vault};
+
+/// The front matter at the top of a note, with the fences around it.
+pub fn front_matter(note: &str) -> Option<&str> {
+    front_matter::split(note).0
+}

@@ -1,0 +1,111 @@
+//! Neon's colours and icons. The colours come from the app's icon: plum on lavender.
+
+use std::{borrow::Cow, rc::Rc};
+
+use gpui_kit::{
+    App, AssetSource, SharedString,
+    component::{Theme, ThemeConfig},
+};
+
+gpui_kit::assets::icon_assets!(Extra, [FilePlus, FolderPlus]);
+
+/// The toolkit's icons, and the few that Neon adds to them.
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        match Extra.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut found = gpui_kit::assets::Assets.list(path)?;
+        found.extend(Extra.list(path)?);
+        Ok(found)
+    }
+}
+
+/// Starts the toolkit with Neon's colours, for light and for dark.
+pub fn init(cx: &mut App) {
+    gpui_kit::init(cx);
+    let [light, dark] = themes();
+    let mode = Theme::global(cx).mode;
+    let theme = Theme::global_mut(cx);
+    (theme.light_theme, theme.dark_theme) = (Rc::new(light), Rc::new(dark));
+    Theme::change(mode, None, cx);
+}
+
+fn themes() -> [ThemeConfig; 2] {
+    serde_json::from_str(include_str!("theme.json")).expect("theme.json is part of the program")
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        Hsla, Rgba, TestAppContext,
+        component::{ActiveTheme as _, ThemeMode},
+    };
+
+    use super::*;
+
+    /// How far apart two colours are, as WCAG counts it.
+    fn contrast(one: Hsla, other: Hsla) -> f32 {
+        let light = |color: Hsla| {
+            let color = Rgba::from(color);
+            let part = |value: f32| {
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b) + 0.05
+        };
+        let (one, other) = (light(one), light(other));
+        one.max(other) / one.min(other)
+    }
+
+    #[test]
+    fn every_icon_that_neon_adds_can_be_drawn() {
+        for icon in Extra.list("").unwrap() {
+            assert!(Assets.load(&icon).unwrap().is_some(), "{icon}");
+        }
+        assert!(Assets.load("icons/folder.svg").unwrap().is_some());
+    }
+
+    #[gpui_kit::test]
+    fn text_is_easy_to_read_in_light_and_dark(cx: &mut TestAppContext) {
+        cx.update(init);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.read(|cx| {
+                let theme = cx.theme();
+                for (what, text, behind) in [
+                    ("text", theme.foreground, theme.background),
+                    ("muted", theme.muted_foreground, theme.background),
+                    ("banner", theme.foreground, theme.muted),
+                    ("link", theme.link, theme.background),
+                    ("button", theme.primary_foreground, theme.primary),
+                    ("sidebar", theme.sidebar_foreground, theme.sidebar),
+                    ("sidebar muted", theme.muted_foreground, theme.sidebar),
+                    (
+                        "selected",
+                        theme.sidebar_accent_foreground,
+                        theme.sidebar_accent,
+                    ),
+                    (
+                        "selected muted",
+                        theme.muted_foreground,
+                        theme.sidebar_accent,
+                    ),
+                    ("problem", theme.danger, theme.background),
+                ] {
+                    let found = contrast(text, behind);
+                    assert!(found >= 4.5, "{what} in {mode:?}: {found}");
+                }
+            });
+        }
+    }
+}

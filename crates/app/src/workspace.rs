@@ -735,9 +735,9 @@ pub fn run(settings: Settings) -> neon_vault::Result<()> {
         .map(|folder| Library::open(&folder))
         .transpose()?;
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(crate::look::Assets)
         .run(move |cx: &mut App| {
-            gpui_kit::init(cx);
+            crate::look::init(cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-n", NewNote, None),
                 KeyBinding::new("cmd-o", OpenVault, None),
