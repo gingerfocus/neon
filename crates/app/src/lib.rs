@@ -3,7 +3,9 @@
 mod document;
 pub mod library;
 pub mod pane;
+pub mod settings;
 pub mod sidebar;
+mod vim;
 mod watch;
 pub mod workspace;
 

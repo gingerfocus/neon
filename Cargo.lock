@@ -4510,6 +4510,7 @@ dependencies = [
  "lsp-types",
  "neon-vault",
  "notify",
+ "serde_json",
  "tempfile",
  "trash",
 ]

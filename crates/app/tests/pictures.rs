@@ -12,7 +12,7 @@ use gpui_kit::{
     px, size,
     test::TestWindowExt as _,
 };
-use neon::{library::Library, workspace::Workspace};
+use neon::{library::Library, settings::Settings, workspace::Workspace};
 use neon_vault::{NewAsset, NotePath, Vault};
 
 const REPORT: &str = "The transfer from [[Two bodies]] holds to about 0.1 % once the
@@ -86,8 +86,29 @@ fn main() {
         None,
         Some(name_in_folder),
     );
+    for (name, keys) in [("vim", VIM_OPERATOR), ("vim-visual", VIM_VISUAL)] {
+        picture(
+            &mut cx,
+            &root,
+            &folder.join(format!("{name}.png")),
+            Some(&NotePath::new("Reading list.md").unwrap()),
+            None,
+            Some(keys),
+        );
+    }
     let empty = dir.path().join("Empty");
     picture(&mut cx, &empty, &folder.join("empty.png"), None, None, None);
+}
+
+/// A word changed and half a command typed.
+const VIM_OPERATOR: fn(&mut Window, &mut App) = |window, cx| press(window, cx, "j w d w 2 d");
+const VIM_VISUAL: fn(&mut Window, &mut App) = |window, cx| press(window, cx, "j w v j e");
+
+fn press(window: &mut Window, cx: &mut App, keys: &'static str) {
+    for key in keys.split(' ') {
+        window.press(key, cx);
+        window.render_frame(cx);
+    }
 }
 
 /// Opens the folders down to the deepest one, so the tree is three levels deep.
@@ -118,13 +139,15 @@ fn picture(
     let mut made: Option<Entity<Workspace>> = None;
     let handle = cx
         .open_window(size(px(1120.), px(760.)), |window, cx| {
-            let workspace = cx.new(|cx| Workspace::new(library, window, cx));
+            let workspace = cx.new(|cx| Workspace::new(library, Settings::default(), window, cx));
             made = Some(workspace.clone());
             cx.new(|cx| gpui_kit::base::Root::new(workspace, window, cx))
         })
         .unwrap();
     let workspace = made.expect("the window ran its builder");
     cx.update_window(handle.into(), |_, window, cx| {
+        // Only the active window shows its caret and selection.
+        window.activate_window();
         if let Some(path) = open {
             workspace.update(cx, |workspace, cx| workspace.visit(path, window, cx));
         }
@@ -186,7 +209,8 @@ fn fill(root: &Path) -> NotePath {
         "Daily/2026-12-17.md",
     ] {
         let path = NotePath::new(note).unwrap();
-        vault.create(&path, "A note.\n").unwrap();
+        let text = "# A note\nOne two three four.\nFive six seven eight.\n";
+        vault.create(&path, text).unwrap();
     }
     publish(
         "Literature map of split burns, 1998 to 2026",
