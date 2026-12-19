@@ -89,6 +89,13 @@ session that gives, in the file the `kamio` command uses, so signing in with eit
 enough. The comment that names the agent and its sources is not sent. Agents cannot
 publish to the web through Neon.
 
+Open **Publications** in the sidebar to check every inbox item against your Kamio
+uploads. You can publish an HTML page, open or copy a public link, and remove
+one upload at a time. Markdown stays local. **Changed** means an older version
+is still online. **Missing on Kamio** means none of the saved addresses appear
+in this account. **Refresh** checks again, including uploads made outside Neon.
+Removing an upload leaves local files intact. Another copy may keep the URL live.
+
 Web pages need a Mac for now.
 
 ## Folders

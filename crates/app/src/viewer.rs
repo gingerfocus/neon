@@ -117,6 +117,10 @@ impl Viewer {
         self.path = path;
     }
 
+    pub fn refresh_bar(&self, cx: &mut Context<Self>) {
+        self.bar.update(cx, PublishBar::refresh);
+    }
+
     /// Shows the file again if it changed. One that is gone stays on screen.
     pub fn check_disk(&mut self, cx: &mut Context<Self>) {
         if self.read() {

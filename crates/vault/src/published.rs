@@ -26,27 +26,36 @@ pub struct Address {
 
 /// An address and the page it belongs to. The page is `None` once it is deleted:
 /// the address still works, but a new page with the same path is not that page.
-struct Record {
-    page: Option<NotePath>,
-    address: Address,
+pub struct Record {
+    pub page: Option<NotePath>,
+    pub address: Address,
+}
+
+impl Record {
+    /// Prefer the page's history. Fall back to matching content for moves outside Neon.
+    pub fn for_page<'a>(records: &'a [Self], page: &NotePath, text: &Revision) -> Vec<&'a Address> {
+        let mut known: Vec<_> = records
+            .iter()
+            .filter(|record| record.page.as_ref() == Some(page))
+            .map(|record| &record.address)
+            .collect();
+        if known.is_empty()
+            && let Some(same) = records.iter().find(|r| r.address.text == *text)
+        {
+            known.push(&same.address);
+        }
+        known
+    }
 }
 
 impl Vault {
     /// Where this page was published, oldest first. A page that Neon did not see
     /// move is known by its text.
     pub fn addresses(&self, page: &NotePath, text: &Revision) -> Result<Vec<Address>> {
-        let records = self.records()?;
-        let of = |wanted: &dyn Fn(&Record) -> bool| -> Vec<Address> {
-            let found = records.iter().filter(|record| wanted(record));
-            found.map(|record| record.address.clone()).collect()
-        };
-        let known = of(&|record| record.page.as_ref() == Some(page));
-        if !known.is_empty() {
-            return Ok(known);
-        }
-        let mut same = of(&|record| record.address.text == *text);
-        same.truncate(1);
-        Ok(same)
+        Ok(Record::for_page(&self.publications()?, page, text)
+            .into_iter()
+            .cloned()
+            .collect())
     }
 
     /// Remembers a new address as the page's latest.
@@ -98,7 +107,7 @@ impl Vault {
     }
 
     fn change_records_locked(&self, change: impl FnOnce(&mut Vec<Record>)) -> Result<()> {
-        let mut records = self.records()?;
+        let mut records = self.publications()?;
         let before = to_json(&records);
         change(&mut records);
         let after = to_json(&records);
@@ -108,7 +117,8 @@ impl Vault {
         self.write_hidden(FILE, &format!("{after:#}\n"))
     }
 
-    fn records(&self) -> Result<Vec<Record>> {
+    /// All saved publications, including those whose source was deleted.
+    pub fn publications(&self) -> Result<Vec<Record>> {
         let dir = self.root().join(".neon");
         refuse_symlink(&dir)?;
         let file = dir.join(FILE);

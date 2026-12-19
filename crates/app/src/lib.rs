@@ -3,6 +3,7 @@
 mod document;
 pub mod library;
 pub mod pane;
+mod publications;
 pub mod publish;
 pub mod settings;
 pub mod sidebar;

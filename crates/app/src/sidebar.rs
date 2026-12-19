@@ -63,6 +63,7 @@ impl Item {
 /// Names are as typed, trimmed and not empty. Who carries them out checks them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarEvent {
+    Publications,
     Open(NotePath),
     /// Make a note in a folder and open it.
     CreateNote {
@@ -1008,6 +1009,21 @@ impl Render for Sidebar {
             .text_size(px(13.))
             .child(self.header(cx))
             .child(list)
+            .child(
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("publications")
+                            .label("Publications")
+                            .ghost()
+                            .w_full()
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Publications)),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -1489,7 +1505,7 @@ fn walk(
     }
 }
 
-fn inbox_meta(item: &InboxItem, now: SystemTime) -> String {
+pub(crate) fn inbox_meta(item: &InboxItem, now: SystemTime) -> String {
     let when = ago(item.arrived, now);
     match item.provenance.as_ref().map(|known| known.agent.trim()) {
         Some(agent) if !agent.is_empty() => format!("{agent} · {when}"),
