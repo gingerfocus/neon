@@ -10,7 +10,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use crate::{Error, NotePath, Result};
+use crate::{Error, FolderPath, NotePath, Result};
 
 /// Gives every temporary file of this process a distinct name.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -81,7 +81,14 @@ impl Vault {
     /// Every note, sorted by path. Hidden files and folders, symlinks and other
     /// file types are skipped, as are names [`NotePath`] refuses.
     pub fn list(&self) -> Result<Vec<Entry>> {
+        Ok(self.scan()?.0)
+    }
+
+    /// Every note as in [`Vault::list`], and every folder that could hold one,
+    /// empty ones included. Both are sorted; the root is left out.
+    pub fn scan(&self) -> Result<(Vec<Entry>, Vec<FolderPath>)> {
         let mut entries = Vec::new();
+        let mut seen = Vec::new();
         let mut folders = vec![String::new()];
         while let Some(folder) = folders.pop() {
             let dir = self.root.join(&folder);
@@ -107,6 +114,10 @@ impl Vault {
                     format!("{folder}/{name}")
                 };
                 if file_type.is_dir() {
+                    let Ok(path) = FolderPath::new(relative.clone()) else {
+                        continue;
+                    };
+                    seen.push(path);
                     folders.push(relative);
                 } else if file_type.is_file() {
                     let Ok(path) = NotePath::new(relative) else {
@@ -121,7 +132,8 @@ impl Vault {
             }
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(entries)
+        seen.sort();
+        Ok((entries, seen))
     }
 
     pub fn read(&self, path: &NotePath) -> Result<Note> {
@@ -170,10 +182,16 @@ impl Vault {
         Ok(digest(text.as_bytes()))
     }
 
-    /// Moves a note, making its folders. Never replaces a file. Links are by
-    /// name, so they keep working when only the folder changes.
+    /// Moves a note, making its folders. Never replaces a file. Links
+    /// are left as they are; [`Vault::move_note`] also fixes those.
     pub fn rename(&self, from: &NotePath, to: &NotePath) -> Result<()> {
         let _lock = self.lock()?;
+        self.rename_locked(from, to)
+    }
+
+    /// [`Vault::rename`] for a caller that already holds the lock. Taking the
+    /// lock twice in one process would wait forever.
+    pub(crate) fn rename_locked(&self, from: &NotePath, to: &NotePath) -> Result<()> {
         let (from_file, from_meta) = self.checked(from)?;
         let from_meta = from_meta.ok_or_else(|| Error::NotFound(from.clone()))?;
         if from == to {
@@ -225,7 +243,7 @@ impl Vault {
     }
 
     /// Takes the vault's write lock. The file is released when the result drops.
-    fn lock(&self) -> Result<File> {
+    pub(crate) fn lock(&self) -> Result<File> {
         let dir = self.root.join(".neon");
         refuse_symlink(&dir)?;
         fs::create_dir_all(&dir).map_err(io_at(&dir))?;
@@ -282,7 +300,7 @@ fn digest(bytes: &[u8]) -> Revision {
     Revision(hash.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
+pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     move |error| Error::Io(path.to_path_buf(), error)
 }
 
@@ -334,13 +352,13 @@ fn refuse_symlink(path: &Path) -> Result<()> {
     }
 }
 
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
+pub(crate) fn same_file(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
 /// Makes a new or moved name durable. Best effort: the change has already
 /// happened, and some file systems cannot sync a folder.
-fn sync_parent(path: &Path) {
+pub(crate) fn sync_parent(path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = File::open(dir).and_then(|dir| dir.sync_all());
     }

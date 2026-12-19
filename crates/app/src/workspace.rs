@@ -1,6 +1,10 @@
 //! The window's contents: it carries out what the sidebar and the pane ask for.
 
-use std::{path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use futures_util::StreamExt as _;
 use gpui_kit::{
@@ -16,17 +20,17 @@ use gpui_kit::{
     prelude::*,
     px, size,
 };
-use neon_vault::{Error, NotePath};
+use neon_vault::{Error, FolderPath, NotePath};
 use notify::RecommendedWatcher;
 
 use crate::{
     library::{Contents, Library},
     pane::{Pane, PaneEvent, Save},
-    sidebar::{Sidebar, SidebarEvent},
+    sidebar::{Item, Sidebar, SidebarEvent},
     watch::watch,
 };
 
-gpui_kit::actions!(neon, [NewNote, Back, Forward, Quit]);
+gpui_kit::actions!(neon, [NewNote, SwitchSide, Back, Forward, Quit]);
 
 /// Changes arrive in bursts; wait this long after the first before reading.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -43,6 +47,8 @@ pub struct Workspace {
     stale: bool,
     /// Show the open note's row once the sidebar knows where it is.
     reveal: bool,
+    /// Puts a file or folder in the Trash. Tests replace it.
+    trash: fn(&Path) -> Result<(), String>,
     _watching: Option<(RecommendedWatcher, Task<()>)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -65,6 +71,7 @@ impl Workspace {
             reading: None,
             stale: false,
             reveal: false,
+            trash: move_to_trash,
             _watching: None,
             _subscriptions: subscriptions,
         }
@@ -149,21 +156,56 @@ impl Workspace {
     ) {
         match event {
             SidebarEvent::Open(path) => self.visit(path, window, cx),
-            SidebarEvent::Place { note, project } => self.place(note, project, window, cx),
-            SidebarEvent::CreateProject { name, place } => {
-                let made = self.library.read(cx).vault().create_project(name);
+            SidebarEvent::CreateNote { folder, name } => match note_named(folder, name) {
+                Some(path) => self.create(&path, window, cx),
+                None => bad_name(name, window, cx),
+            },
+            SidebarEvent::CreateFolder {
+                folder,
+                name,
+                place,
+            } => {
+                let Some(path) = folder_named(folder, name) else {
+                    return bad_name(name, window, cx);
+                };
+                let made = self.library.read(cx).vault().create_folder(&path);
                 match (made, place) {
-                    (Ok(()), Some(note)) => self.place(note, name, window, cx),
-                    (Ok(()), None) => self.reload(window, cx),
+                    (Ok(()), Some(item)) => self.move_into(item, &path, window, cx),
+                    (Ok(()), None) => {
+                        self.sidebar.update(cx, |sidebar, cx| {
+                            sidebar.point_at(Item::Folder(path), cx);
+                        });
+                        self.reload(window, cx);
+                    }
                     (Err(error), _) => {
-                        notice(format!("Could not make the project: {error}"), window, cx);
+                        notice(format!("Could not make the folder: {error}"), window, cx);
                     }
                 }
             }
-            SidebarEvent::CreateNote(name) => match note_named(name) {
-                Some(path) => self.create(&path, window, cx),
-                None => notice(format!("“{name}” cannot be a note's name"), window, cx),
-            },
+            SidebarEvent::Move { item, to } => self.move_into(item, to, window, cx),
+            SidebarEvent::Rename { item, name } => {
+                let to = match item {
+                    Item::Note(path) => note_named(&folder_of(path), name).map(Item::Note),
+                    Item::Folder(path) => {
+                        folder_named(&path.parent().unwrap_or_default(), name).map(Item::Folder)
+                    }
+                };
+                match to {
+                    Some(to) => self.move_item(item, &to, window, cx),
+                    None => bad_name(name, window, cx),
+                }
+            }
+            SidebarEvent::Delete(item) => self.ask_delete(item, window, cx),
+            SidebarEvent::Reveal(item) => cx.reveal_path(&self.file(item, cx)),
+        }
+    }
+
+    /// Where an item is on disk.
+    fn file(&self, item: &Item, cx: &App) -> PathBuf {
+        let root = self.library.read(cx).vault().root();
+        match item {
+            Item::Note(path) => root.join(path.as_str()),
+            Item::Folder(path) => root.join(path.as_str()),
         }
     }
 
@@ -223,34 +265,126 @@ impl Workspace {
         }
     }
 
-    fn place(
+    fn move_into(
         &mut self,
-        note: &NotePath,
-        project: &str,
+        item: &Item,
+        folder: &FolderPath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_open = self.pane.read(cx).path() == Some(note);
-        // Text that cannot be saved must not lose the file it belongs to.
-        if is_open && !self.pane.update(cx, |pane, cx| pane.save(cx)) {
-            return;
+        let to = match item {
+            Item::Note(path) => folder.note(path.name()).map(Item::Note),
+            Item::Folder(path) => folder.folder(path.name()).map(Item::Folder),
+        };
+        match to {
+            Ok(to) => self.move_item(item, &to, window, cx),
+            Err(error) => notice(format!("Could not move it: {error}"), window, cx),
         }
-        let placed = self.library.read(cx).vault().place(note, project);
-        match placed {
-            Ok(to) => {
-                for visited in self.back.iter_mut().chain(&mut self.forward) {
-                    if visited == note {
-                        *visited = to.clone();
-                    }
-                }
-                if is_open {
-                    self.pane.update(cx, |pane, cx| pane.moved(to, cx));
-                    self.reveal = true;
-                }
-                self.reload(window, cx);
+    }
+
+    /// Moves or renames, keeps links working, and follows the open note.
+    fn move_item(&mut self, from: &Item, to: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        // Text that cannot be saved must not lose the file it belongs to, and
+        // links in it can only be rewritten on disk.
+        if !self.pane.update(cx, |pane, cx| pane.save(cx)) {
+            return notice(
+                "Save or discard this note's edits first.".into(),
+                window,
+                cx,
+            );
+        }
+        let vault = self.library.read(cx).vault();
+        let moved = match (from, to) {
+            (Item::Note(from), Item::Note(to)) => vault.move_note(from, to),
+            (Item::Folder(from), Item::Folder(to)) => vault.move_folder(from, to),
+            _ => return,
+        };
+        let moved = match moved {
+            Ok(moved) => moved,
+            Err(error) => return notice(format!("Could not move it: {error}"), window, cx),
+        };
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.moved(from, to, cx));
+        let paths: HashMap<&NotePath, &NotePath> =
+            moved.notes.iter().map(|(from, to)| (from, to)).collect();
+        for visited in self.back.iter_mut().chain(&mut self.forward) {
+            if let Some(to) = paths.get(visited) {
+                *visited = (*to).clone();
             }
-            Err(error) => notice(format!("Could not move the note: {error}"), window, cx),
         }
+        let open = self.pane.read(cx).path().and_then(|path| paths.get(path));
+        if let Some(to) = open {
+            window.set_window_title(to.name());
+            self.pane
+                .update(cx, |pane, cx| pane.moved((*to).clone(), cx));
+            self.reveal = true;
+        }
+        if !moved.not_relinked.is_empty() {
+            let names: Vec<&str> = moved.not_relinked.iter().map(NotePath::name).collect();
+            let message = format!(
+                "Links in these notes could not be updated: {}",
+                names.join(", ")
+            );
+            notice(message, window, cx);
+        }
+        self.reload(window, cx);
+    }
+
+    /// Deletes, after asking if that takes notes the user may not have in mind.
+    fn ask_delete(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let Item::Folder(folder) = item else {
+            return self.delete(item, window, cx);
+        };
+        let notes = self.library.read(cx).notes();
+        let count = notes
+            .iter()
+            .filter(|note| folder.holds(note.path.as_str()))
+            .count();
+        if count == 0 {
+            return self.delete(item, window, cx);
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Move “{}” to the Trash?", folder.name()),
+            Some(&match count {
+                1 => "It holds 1 note.".to_owned(),
+                count => format!("It holds {count} notes."),
+            }),
+            &["Cancel", "Move to Trash"],
+            cx,
+        );
+        let item = item.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(1) {
+                this.update_in(cx, |this, window, cx| this.delete(&item, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn delete(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.pane.read(cx).path().cloned();
+        let deletes_open = open.is_some_and(|open| match item {
+            Item::Note(path) => *path == open,
+            Item::Folder(folder) => folder.holds(open.as_str()),
+        });
+        // The Trash should get the text as it is on screen.
+        if deletes_open && !self.pane.update(cx, |pane, cx| pane.save(cx)) {
+            return notice(
+                "Save or discard this note's edits first.".into(),
+                window,
+                cx,
+            );
+        }
+        if let Err(error) = (self.trash)(&self.file(item, cx)) {
+            return notice(format!("Could not delete it: {error}"), window, cx);
+        }
+        if deletes_open {
+            window.set_window_title("Neon");
+            self.pane.update(cx, |pane, cx| pane.close_note(window, cx));
+        }
+        self.reload(window, cx);
     }
 
     /// Makes an empty note and opens it. Opens the one that is there, if any.
@@ -271,6 +405,16 @@ impl Workspace {
     fn ask_note_name(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.ask_note_name(window, cx));
+    }
+
+    /// Moves the keyboard between the files and the text.
+    fn switch_side(&mut self, _: &SwitchSide, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar.read(cx).has_keyboard(window) {
+            self.pane.update(cx, |pane, cx| pane.focus(window, cx));
+        } else {
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.take_keyboard(window, cx));
+        }
     }
 
     /// Saves and quits. If the text cannot be saved, asks first.
@@ -300,6 +444,7 @@ impl Render for Workspace {
             .size_full()
             .key_context("Neon")
             .on_action(cx.listener(Self::ask_note_name))
+            .on_action(cx.listener(Self::switch_side))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
@@ -320,15 +465,47 @@ fn notice(message: String, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::error(SharedString::from(message)), cx);
 }
 
+fn bad_name(name: &str, window: &mut Window, cx: &mut App) {
+    notice(format!("“{name}” cannot be used as a name"), window, cx);
+}
+
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    let context = trash::TrashContext::default();
+    // The default asks the Finder, which needs the user's permission.
+    #[cfg(target_os = "macos")]
+    let context = {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos as _};
+        let mut context = context;
+        context.set_delete_method(DeleteMethod::NsFileManager);
+        context
+    };
+    context.delete(path).map_err(|error| error.to_string())
+}
+
+fn folder_of(path: &NotePath) -> FolderPath {
+    // A note's path is valid, so its folder is too.
+    FolderPath::new(path.folder()).unwrap_or_default()
+}
+
 /// The path for a note the user names. A `/` puts it in a folder. Characters that
 /// would break a link to it are refused.
-fn note_named(name: &str) -> Option<NotePath> {
+fn note_named(folder: &FolderPath, name: &str) -> Option<NotePath> {
     let name = name.strip_suffix(".md").unwrap_or(name);
+    folder.note(&tidy(name)?).ok()
+}
+
+/// The path for a folder the user names, by the same rules.
+fn folder_named(folder: &FolderPath, name: &str) -> Option<FolderPath> {
+    let name = tidy(name).filter(|name| !name.is_empty())?;
+    folder.folder(&name).ok()
+}
+
+fn tidy(name: &str) -> Option<String> {
     if name.contains(['[', ']', '#', '^', '|', ':']) {
         return None;
     }
     let parts: Vec<&str> = name.split('/').map(str::trim).collect();
-    NotePath::new(format!("{}.md", parts.join("/"))).ok()
+    Some(parts.join("/"))
 }
 
 /// Opens the vault in a window and runs until the user quits.
@@ -340,6 +517,7 @@ pub fn run(folder: &Path) -> neon_vault::Result<()> {
             gpui_kit::init(cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-n", NewNote, None),
+                KeyBinding::new("cmd-shift-e", SwitchSide, None),
                 KeyBinding::new("ctrl-cmd-left", Back, None),
                 KeyBinding::new("ctrl-cmd-right", Forward, None),
                 KeyBinding::new("cmd-q", Quit, None),
@@ -413,6 +591,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
         Menu::new("Go").items([
+            MenuItem::action("Files or Text", SwitchSide),
             MenuItem::action("Back", Back),
             MenuItem::action("Forward", Forward),
         ]),
@@ -437,6 +616,10 @@ mod tests {
 
     fn note(path: &str) -> NotePath {
         NotePath::new(path).unwrap()
+    }
+
+    fn folder(path: &str) -> FolderPath {
+        FolderPath::new(path).unwrap()
     }
 
     fn setup(cx: &mut TestAppContext, notes: &[(&str, &str)]) -> Fixture {
@@ -482,6 +665,13 @@ mod tests {
             });
         }
 
+        fn ask(&self, cx: &mut TestAppContext, event: SidebarEvent) {
+            self.run(cx, |workspace, window, cx| {
+                let sidebar = workspace.sidebar.clone();
+                workspace.on_sidebar(&sidebar, &event, window, cx);
+            });
+        }
+
         fn open_note(&self, cx: &mut TestAppContext) -> Option<String> {
             cx.read(|cx| {
                 let pane = self.workspace.read(cx).pane.read(cx);
@@ -513,7 +703,8 @@ mod tests {
         // Placing it keeps edits that were not saved yet, and keeps it open.
         fixture.act(cx, |window, cx| window.input("Mine. ", cx));
         fixture.run(cx, |workspace, window, cx| {
-            workspace.place(&note("Inbox/Report.md"), "Orbits", window, cx);
+            let item = Item::Note(note("Inbox/Report.md"));
+            workspace.move_into(&item, &folder("Projects/Orbits"), window, cx);
         });
         assert_eq!(fixture.open_note(cx).unwrap(), "Projects/Orbits/Report.md");
         assert!(
@@ -529,20 +720,21 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn back_and_forward_follow_a_note_that_moved(cx: &mut TestAppContext) {
+    fn back_and_forward_follow_a_folder_that_moved(cx: &mut TestAppContext) {
         let fixture = setup(
             cx,
-            &[("A.md", "a"), ("B.md", "b"), ("Projects/P/C.md", "c")],
+            &[("F/A.md", "a"), ("B.md", "b"), ("Projects/C.md", "c")],
         );
         fixture.run(cx, |workspace, window, cx| {
-            workspace.visit(&note("A.md"), window, cx);
+            workspace.visit(&note("F/A.md"), window, cx);
             workspace.visit(&note("B.md"), window, cx);
-            workspace.place(&note("A.md"), "P", window, cx);
+            let item = Item::Folder(folder("F"));
+            workspace.move_into(&item, &folder("Projects"), window, cx);
         });
         fixture.run(cx, |workspace, window, cx| {
             workspace.go_back(&Back, window, cx)
         });
-        assert_eq!(fixture.open_note(cx).unwrap(), "Projects/P/A.md");
+        assert_eq!(fixture.open_note(cx).unwrap(), "Projects/F/A.md");
         fixture.run(cx, |workspace, window, cx| {
             workspace.go_forward(&Forward, window, cx);
         });
@@ -561,25 +753,125 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_project_can_be_made_while_placing(cx: &mut TestAppContext) {
+    fn a_folder_can_be_made_while_placing(cx: &mut TestAppContext) {
         let fixture = setup(cx, &[("Inbox/A.md", "a")]);
-        fixture.run(cx, |workspace, window, cx| {
-            let sidebar = workspace.sidebar.clone();
-            let event = SidebarEvent::CreateProject {
+        fixture.ask(
+            cx,
+            SidebarEvent::CreateFolder {
+                folder: FolderPath::root(),
                 name: "New".into(),
-                place: Some(note("Inbox/A.md")),
-            };
-            workspace.on_sidebar(&sidebar, &event, window, cx);
+                place: Some(Item::Note(note("Inbox/A.md"))),
+            },
+        );
+        assert_eq!(fixture.read("New/A.md"), "a");
+    }
+
+    #[gpui_kit::test]
+    fn renaming_the_open_note_keeps_its_edits_and_the_links_to_it(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("A.md", "a"), ("B.md", "See [[A|this]].")]);
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.visit(&note("A.md"), window, cx);
         });
-        assert_eq!(fixture.read("Projects/New/A.md"), "a");
+        fixture.act(cx, |window, cx| window.input("Mine ", cx));
+        fixture.ask(
+            cx,
+            SidebarEvent::Rename {
+                item: Item::Note(note("A.md")),
+                name: "Better".into(),
+            },
+        );
+        assert_eq!(fixture.open_note(cx).unwrap(), "Better.md");
+        assert_eq!(fixture.read("Better.md"), "Mine a");
+        assert_eq!(fixture.read("B.md"), "See [[Better|this]].");
+        fixture.act(cx, |_, cx| {
+            assert!(fixture.workspace.update(cx, |workspace, cx| {
+                workspace.pane.update(cx, |pane, cx| pane.save(cx))
+            }));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_the_open_note_saves_it_first_and_closes_it(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("A.md", "a")]);
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.trash = |path| {
+                let kept = path.with_extension("trashed");
+                fs::rename(path, kept).map_err(|error| error.to_string())
+            };
+            workspace.visit(&note("A.md"), window, cx);
+        });
+        fixture.act(cx, |window, cx| window.input("Mine ", cx));
+        fixture.ask(cx, SidebarEvent::Delete(Item::Note(note("A.md"))));
+        assert_eq!(fixture.open_note(cx), None);
+        assert_eq!(fixture.read("A.trashed"), "Mine a");
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_folder_with_notes_asks_first(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("F/A.md", "a")]);
+        fixture.run(cx, |workspace, _, _| {
+            workspace.trash = |path| fs::remove_dir_all(path).map_err(|error| error.to_string());
+        });
+        fixture.ask(cx, SidebarEvent::Delete(Item::Folder(folder("F"))));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(fixture.read("F/A.md"), "a");
+
+        fixture.ask(cx, SidebarEvent::Delete(Item::Folder(folder("F"))));
+        cx.simulate_prompt_answer("Move to Trash");
+        cx.run_until_parked();
+        assert!(!fixture.dir.path().join("F").exists());
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_renames_an_open_folder_and_comes_back(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("F/G/A.md", "a")]);
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.visit(&note("F/G/A.md"), window, cx);
+        });
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.switch_side(&SwitchSide, window, cx);
+        });
+        for key in ["h", "k", "r"] {
+            fixture.act(cx, |window, cx| window.press(key, cx));
+        }
+        fixture.act(cx, |window, cx| window.input("H", cx));
+        fixture.act(cx, |window, cx| window.press("enter", cx));
+        assert_eq!(fixture.open_note(cx).unwrap(), "H/G/A.md");
+        fixture.act(cx, |window, _| {
+            assert!(window.try_find("note:H/G/A.md").is_some(), "it stays open");
+        });
+        // The cursor is still on the folder.
+        fixture.act(cx, |window, cx| window.press("h", cx));
+        fixture.act(cx, |window, _| {
+            assert!(window.try_find("folder:H").is_some());
+            assert!(window.try_find("folder:H/G").is_none());
+        });
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.switch_side(&SwitchSide, window, cx);
+        });
+        fixture.act(cx, |window, cx| window.input("Mine ", cx));
+        fixture.run(cx, |workspace, _, cx| {
+            assert!(workspace.pane.update(cx, |pane, cx| pane.save(cx)));
+        });
+        assert_eq!(fixture.read("H/G/A.md"), "Mine a");
     }
 
     #[test]
     fn names_that_links_cannot_hold_are_refused() {
-        assert_eq!(note_named("Ideas/ One ").unwrap().as_str(), "Ideas/One.md");
-        assert_eq!(note_named("One.md").unwrap().as_str(), "One.md");
+        let root = FolderPath::root();
+        let named = |name| note_named(&root, name).map(|path| path.to_string());
+        assert_eq!(named("Ideas/ One ").unwrap(), "Ideas/One.md");
+        assert_eq!(named("One.md").unwrap(), "One.md");
+        assert_eq!(
+            note_named(&folder("F"), "One").unwrap().as_str(),
+            "F/One.md"
+        );
+        assert_eq!(folder_named(&folder("F"), " G ").unwrap().as_str(), "F/G");
         for bad in ["", " ", "a#b", "[[a]]", "../a", ".hidden", "a|b"] {
-            assert!(note_named(bad).is_none(), "{bad:?}");
+            assert!(named(bad).is_none(), "{bad:?}");
+            assert!(folder_named(&root, bad).is_none(), "{bad:?}");
         }
     }
 }

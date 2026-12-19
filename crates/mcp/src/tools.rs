@@ -3,8 +3,10 @@
 //! A call that fails in a way the agent can fix gets a normal result with
 //! `isError` set and a sentence saying what to do next.
 
+use std::collections::HashMap;
+
 use neon_vault::{
-    Error as VaultError, INBOX, Index, Names, NewAsset, NotePath, Outgoing, PROJECTS, Provenance,
+    Entry, Error as VaultError, INBOX, Index, Names, NewAsset, NotePath, Outgoing, Provenance,
     Resolution, Revision, Vault,
 };
 use serde_json::{Map, Value, json};
@@ -49,7 +51,7 @@ pub fn definitions() -> Value {
              subject, and again before you update one, since its revision changes whenever it does. \
              Links are written [[Note name]] or [[Note name|shown text]].",
             json!({
-                "note": {"type": "string", "description": "The note's name or path, such as [[Orbits]] or Projects/Orbits/Notes.md."},
+                "note": {"type": "string", "description": "The note's name or path, such as [[Orbits]] or Work/Orbits/Notes.md."},
             }),
             &["note"],
             annotations(true, false, true),
@@ -69,11 +71,12 @@ pub fn definitions() -> Value {
         tool(
             "list",
             "List the vault",
-            "Without a folder, lists the inbox, the projects and how many notes lie outside them. \
-             With a folder, lists every note under it at any depth. Use it to see what is new and \
-             where things are kept.",
+            "Without a folder, lists the inbox, the folders at the top of the vault with how many \
+             notes each holds at any depth, and how many notes lie at the top level. With a folder, \
+             lists every note under it at any depth, then its subfolders with their counts. Empty \
+             folders are listed too. Use it to see what is new and where things are kept.",
             json!({
-                "folder": {"type": "string", "description": "A folder such as Inbox or Projects/Orbits. Leave it out for the overview."},
+                "folder": {"type": "string", "description": "A folder such as Inbox or Work/Orbits. Leave it out for the overview."},
             }),
             &[],
             annotations(true, false, true),
@@ -290,17 +293,31 @@ fn list(vault: &Vault, arguments: &Arguments) -> Outcome {
     if folder.is_empty() {
         return overview(vault);
     }
+    let (entries, folders) = vault.scan()?;
     let prefix = format!("{folder}/");
-    let paths: Vec<String> = vault
-        .list()?
-        .into_iter()
+    let notes: Vec<String> = entries
+        .iter()
         .map(|entry| entry.path.to_string())
         .filter(|path| path.starts_with(&prefix))
         .collect();
-    if paths.is_empty() {
+    let counts = note_counts(&entries);
+    // Direct subfolders only, so each note is counted once, under its own folder.
+    let subfolders: Vec<String> = folders
+        .iter()
+        .filter(|sub| sub.parent().is_some_and(|parent| parent.as_str() == folder))
+        .map(|sub| folder_line(sub.as_str(), &counts))
+        .collect();
+    if notes.is_empty() && subfolders.is_empty() {
         return Ok(vec!["No notes in that folder.".into()]);
     }
-    Ok(vec![capped(paths).join("\n")])
+    let mut sections = Vec::new();
+    if !notes.is_empty() {
+        sections.push(capped(notes).join("\n"));
+    }
+    if !subfolders.is_empty() {
+        sections.push(section("Folders:", subfolders));
+    }
+    Ok(vec![sections.join("\n\n")])
 }
 
 fn overview(vault: &Vault) -> Outcome {
@@ -312,22 +329,46 @@ fn overview(vault: &Vault) -> Outcome {
             None => item.path.to_string(),
         })
         .collect();
-    let projects: Vec<String> = vault
-        .projects()?
+    // Empty folders come from the scan too, so they are listed with zero notes.
+    let (entries, folders) = vault.scan()?;
+    let counts = note_counts(&entries);
+    let top: Vec<String> = folders
         .iter()
-        .map(|project| format!("{} ({})", project.name, count(project.notes.len(), "note")))
+        .filter(|folder| !folder.as_str().contains('/') && folder.as_str() != INBOX)
+        .map(|folder| folder_line(folder.as_str(), &counts))
         .collect();
-    let other = vault
-        .list()?
+    let top_level = entries
         .iter()
-        .filter(|entry| !in_inbox(entry.path.as_str()) && !in_project(entry.path.as_str()))
+        .filter(|entry| !entry.path.as_str().contains('/'))
         .count();
     let sections = [
         section("Inbox:", inbox),
-        section("Projects:", projects),
-        format!("Other notes: {other}"),
+        section("Folders:", top),
+        format!("Notes at the top level: {top_level}"),
     ];
     Ok(vec![sections.join("\n\n")])
+}
+
+/// How many notes lie in each folder at any depth, by the folder's path. A
+/// note counts for every folder above it, so a folder's count includes its
+/// subfolders.
+fn note_counts(entries: &[Entry]) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    for entry in entries {
+        let mut folder = entry.path.folder();
+        while !folder.is_empty() {
+            *counts.entry(folder).or_insert(0) += 1;
+            folder = folder.rsplit_once('/').map_or("", |(up, _)| up);
+        }
+    }
+    counts
+}
+
+/// A folder's path with its note count, such as `Work (12 notes)`. A folder
+/// with no notes gets `0 notes`.
+fn folder_line(path: &str, counts: &HashMap<&str, usize>) -> String {
+    let n = counts.get(path).copied().unwrap_or(0);
+    format!("{path} ({})", count(n, "note"))
 }
 
 fn publish(vault: &Vault, arguments: &Arguments) -> Outcome {
@@ -465,18 +506,6 @@ fn count(n: usize, noun: &str) -> String {
     }
 }
 
-fn in_inbox(path: &str) -> bool {
-    path.strip_prefix(INBOX)
-        .is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// Whether a note sits inside a project, not directly in `Projects/`.
-fn in_project(path: &str) -> bool {
-    path.strip_prefix(PROJECTS)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|rest| rest.contains('/'))
-}
-
 fn join(paths: &[NotePath]) -> String {
     paths
         .iter()
@@ -488,6 +517,7 @@ fn join(paths: &[NotePath]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neon_vault::FolderPath;
     use tempfile::TempDir;
 
     fn vault() -> (TempDir, Vault) {
@@ -523,13 +553,13 @@ mod tests {
     fn a_note_can_be_given_as_a_link() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::open(dir.path()).unwrap();
-        let path = NotePath::new("Projects/X/Two bodies.md").unwrap();
+        let path = NotePath::new("Work/X/Two bodies.md").unwrap();
         vault.create(&path, "text").unwrap();
         for given in [
             "Two bodies",
             "[[Two bodies]]",
             "[[X/Two bodies#Setup|setup]]",
-            "Projects/X/Two bodies.md",
+            "Work/X/Two bodies.md",
         ] {
             let found = resolve(&vault, given).unwrap_or_else(|failed| panic!("{}", failed.0));
             assert_eq!(found, path, "{given}");
@@ -717,23 +747,75 @@ mod tests {
     }
 
     #[test]
-    fn list_of_a_folder_shows_its_notes_at_any_depth() {
+    fn list_of_a_folder_shows_its_notes_at_any_depth_then_its_subfolders() {
         let (_dir, vault) = vault();
-        make(&vault, "Projects/Orbits/a.md", "");
-        make(&vault, "Projects/Orbits/deep/b.md", "");
-        make(&vault, "Projects/Other/c.md", "");
-        let result = run(&vault, "list", json!({"folder": "Projects/Orbits/"}));
+        make(&vault, "Work/Orbits/a.md", "");
+        make(&vault, "Work/Orbits/deep/b.md", "");
+        make(&vault, "Work/Other/c.md", "");
+        let result = run(&vault, "list", json!({"folder": "Work/Orbits/"}));
         assert_eq!(
             text(&result),
-            "Projects/Orbits/a.md\nProjects/Orbits/deep/b.md"
+            "Work/Orbits/a.md\nWork/Orbits/deep/b.md\n\nFolders:\nWork/Orbits/deep (1 note)"
         );
+    }
+
+    #[test]
+    fn list_of_a_folder_counts_subfolders_and_shows_empty_ones() {
+        let (_dir, vault) = vault();
+        make(&vault, "Work/Orbits/a.md", "");
+        make(&vault, "Work/Orbits/deep/b.md", "");
+        make(&vault, "Work/Orbits/deep/c.md", "");
+        make(&vault, "Work/Orbits/deep/deeper/d.md", "");
+        vault
+            .create_folder(&FolderPath::new("Work/Orbits/Empty").unwrap())
+            .unwrap();
+        let result = run(&vault, "list", json!({"folder": "Work/Orbits"}));
+        assert_eq!(
+            text(&result),
+            "Work/Orbits/a.md\nWork/Orbits/deep/b.md\nWork/Orbits/deep/c.md\nWork/Orbits/deep/deeper/d.md\n\n\
+             Folders:\nWork/Orbits/Empty (0 notes)\nWork/Orbits/deep (3 notes)"
+        );
+    }
+
+    #[test]
+    fn list_of_a_folder_with_only_empty_subfolders_shows_them() {
+        let (_dir, vault) = vault();
+        vault
+            .create_folder(&FolderPath::new("Bare/Empty").unwrap())
+            .unwrap();
+        let result = run(&vault, "list", json!({"folder": "Bare"}));
+        assert_eq!(text(&result), "Folders:\nBare/Empty (0 notes)");
+    }
+
+    #[test]
+    fn overview_lists_top_folders_with_counts_and_top_level_notes() {
+        let (_dir, vault) = vault();
+        make(&vault, "Work/Orbits/a.md", "");
+        make(&vault, "Work/b.md", "");
+        make(&vault, "Ideas/x.md", "");
+        make(&vault, "Inbox/Report.md", "");
+        make(&vault, "loose.md", "");
+        vault
+            .create_folder(&FolderPath::new("Empty").unwrap())
+            .unwrap();
+        let result = run(&vault, "list", json!({}));
+        let output = text(&result);
+        assert!(
+            output.ends_with(
+                "Folders:\nEmpty (0 notes)\nIdeas (1 note)\nWork (2 notes)\n\n\
+                 Notes at the top level: 1"
+            ),
+            "{output}"
+        );
+        assert!(output.contains("Inbox/Report.md"), "{output}");
+        assert!(!output.contains("Inbox (1 note)"), "{output}");
     }
 
     #[test]
     fn list_of_an_unknown_or_differently_cased_folder_finds_nothing() {
         let (_dir, vault) = vault();
-        make(&vault, "Projects/Orbits/a.md", "");
-        for folder in ["Nope", "projects/Orbits", "Projects/Orb"] {
+        make(&vault, "Work/Orbits/a.md", "");
+        for folder in ["Nope", "work/Orbits", "Work/Orb"] {
             let result = run(&vault, "list", json!({"folder": folder}));
             assert_eq!(text(&result), "No notes in that folder.", "{folder}");
         }

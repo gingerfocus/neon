@@ -5,6 +5,7 @@
 //! agent, may change them at any time, so reads go to disk and writes carry the
 //! [`Revision`] they were based on.
 
+mod arrange;
 mod error;
 mod front_matter;
 mod inbox;
@@ -13,9 +14,10 @@ mod link;
 mod path;
 mod vault;
 
+pub use arrange::Moved;
 pub use error::{Error, Result};
-pub use inbox::{INBOX, InboxItem, NewAsset, PROJECTS, Project, Provenance};
+pub use inbox::{INBOX, InboxItem, NewAsset, Provenance};
 pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution};
 pub use link::{Link, links};
-pub use path::NotePath;
+pub use path::{FolderPath, NotePath};
 pub use vault::{Entry, Note, Revision, Vault, default_folder};
