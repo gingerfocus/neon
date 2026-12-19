@@ -64,6 +64,7 @@ impl Item {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarEvent {
     Publications,
+    Skills,
     Open(NotePath),
     /// Make a note in a folder and open it.
     CreateNote {
@@ -974,6 +975,18 @@ impl Sidebar {
     }
 }
 
+/// A button below the files that opens a page.
+fn page_button(id: &'static str, label: &'static str, icon: IconName) -> Button {
+    // The label takes the rest of the row, so the buttons start at the left.
+    Button::new(id)
+        .ghost()
+        .small()
+        .w_full()
+        .icon(icon)
+        .accessibility_label(label)
+        .child(div().flex_1().child(label))
+}
+
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self._focus_watch.is_empty() {
@@ -1015,13 +1028,13 @@ impl Render for Sidebar {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Button::new("publications")
-                            .label("Publications")
-                            .ghost()
-                            .w_full()
-                            .on_click(
-                                cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Publications)),
-                            ),
+                        page_button("publications", "Publications", IconName::Globe).on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Publications)),
+                        ),
+                    )
+                    .child(
+                        page_button("skills", "Skills", IconName::BookOpen)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Skills))),
                     ),
             )
     }

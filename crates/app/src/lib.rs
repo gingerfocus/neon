@@ -7,6 +7,8 @@ mod publications;
 pub mod publish;
 pub mod settings;
 pub mod sidebar;
+pub mod skill_links;
+pub mod skills;
 mod viewer;
 mod vim;
 mod watch;

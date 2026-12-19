@@ -129,6 +129,25 @@ server uses the vault you chose in Neon, and follows when you open another.
 | `publish` | Puts a new document in the inbox, as Markdown or a web page |
 | `update` | Replaces the body of a document an agent published |
 
+## Skills
+
+Open **Skills** in the sidebar to keep your agents' skills in one folder, in the vault or
+anywhere else. Each skill is a folder with a `SKILL.md`. **Turn On** links it into the
+places where the agents on this computer look, so there is one copy to edit:
+
+| Agent | Folder |
+|---|---|
+| Claude Code | `~/.claude/skills` |
+| Codex | `~/.codex/skills` |
+| OpenCode | `~/.config/opencode/skills` |
+| Gemini | `~/.gemini/config/skills` |
+| Others | `~/.agents/skills` |
+
+A skill with `disable-model-invocation: true` goes only to Claude Code and Codex, which
+leave it to you to start. Neon removes only links that lead to your skills, and never
+replaces what is already there. The links are symbolic links, and nothing else records
+them, so you can also make or delete them yourself.
+
 ## Layout
 
 | Crate | What it is |

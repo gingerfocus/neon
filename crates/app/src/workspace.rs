@@ -31,6 +31,7 @@ use crate::{
     publications::{Action, Publications},
     settings::Settings,
     sidebar::{Item, Sidebar, SidebarEvent},
+    skills::{self, SkillsPage},
     viewer::{CloseWindow, Viewer},
     watch::watch,
     welcome::Welcome,
@@ -46,12 +47,21 @@ gpui_kit::actions!(
 /// Changes arrive in bursts; wait this long after the first before reading.
 const SETTLE: Duration = Duration::from_millis(150);
 
+/// What the right side shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Note,
+    Publications,
+    Skills,
+}
+
 pub struct Workspace {
     library: Entity<Library>,
     sidebar: Entity<Sidebar>,
     pane: Entity<Pane>,
     publications: Entity<Publications>,
-    publishing: bool,
+    skills: Entity<SkillsPage>,
+    page: Page,
     settings: Settings,
     back: Vec<NotePath>,
     forward: Vec<NotePath>,
@@ -86,13 +96,28 @@ impl Workspace {
             pane
         });
         let publications = cx.new(|cx| Publications::new(library.read(cx).vault().clone()));
+        // Tests must not find the user's agents.
+        let home = if cfg!(test) {
+            None
+        } else {
+            std::env::home_dir()
+        };
+        let skills =
+            cx.new(|cx| SkillsPage::new(settings.skills(), home, library.read(cx).vault().root()));
         let subscriptions = vec![
+            cx.subscribe_in(&skills, window, Self::on_skills),
+            cx.observe_window_activation(window, |this, window, cx| {
+                // A skill may have changed in another program.
+                if this.page == Page::Skills && window.is_window_active() {
+                    this.skills.update(cx, |page, cx| page.refresh(cx));
+                }
+            }),
             cx.subscribe_in(
                 &publications,
                 window,
                 |this: &mut Self, _, event, window, cx| match event {
                     Action::Open(path) => this.visit(path, window, cx),
-                    Action::Close => this.close_publications(window, cx),
+                    Action::Close => this.close_page(window, cx),
                     Action::Changed => this.for_viewers(cx, |viewer, _, cx| viewer.refresh_bar(cx)),
                 },
             ),
@@ -104,7 +129,8 @@ impl Workspace {
             sidebar,
             pane,
             publications,
-            publishing: false,
+            skills,
+            page: Page::Note,
             settings,
             back: Vec::new(),
             forward: Vec::new(),
@@ -177,8 +203,10 @@ impl Workspace {
             }),
             Err(error) => notice(format!("Could not read the vault: {error}"), window, cx),
         }
-        if self.publishing {
-            self.publications.update(cx, |page, cx| page.load_local(cx));
+        match self.page {
+            Page::Note => {}
+            Page::Publications => self.publications.update(cx, |page, cx| page.load_local(cx)),
+            Page::Skills => self.skills.update(cx, |page, cx| page.refresh(cx)),
         }
         self.pane.update(cx, |pane, cx| pane.check_disk(window, cx));
         self.for_viewers(cx, |viewer, _, cx| viewer.check_disk(cx));
@@ -202,9 +230,14 @@ impl Workspace {
     ) {
         match event {
             SidebarEvent::Publications => {
-                self.publishing = true;
+                self.page = Page::Publications;
                 self.publications
                     .update(cx, |page, cx| page.refresh(window, cx));
+                cx.notify();
+            }
+            SidebarEvent::Skills => {
+                self.page = Page::Skills;
+                self.skills.update(cx, |page, cx| page.refresh(cx));
                 cx.notify();
             }
             SidebarEvent::Open(path) => self.visit(path, window, cx),
@@ -282,8 +315,37 @@ impl Workspace {
         }
     }
 
-    fn close_publications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.publishing = false;
+    fn on_skills(
+        &mut self,
+        _: &Entity<SkillsPage>,
+        event: &skills::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            skills::Action::Folder(folder) => {
+                if let Err(error) = self.settings.set_skills(folder) {
+                    notice(format!("Could not remember this: {error}"), window, cx);
+                }
+            }
+            // One outside the vault opens in the user's own editor.
+            skills::Action::Open(file) => match self.in_vault(file, cx) {
+                Some(path) => self.visit(&path, window, cx),
+                None => cx.open_with_system(file),
+            },
+            skills::Action::Close => self.close_page(window, cx),
+        }
+    }
+
+    /// The note that a file is, if the vault has it.
+    fn in_vault(&self, file: &Path, cx: &App) -> Option<NotePath> {
+        let root = self.library.read(cx).vault().root().canonicalize().ok()?;
+        NotePath::new(file.strip_prefix(root).ok()?.to_str()?).ok()
+    }
+
+    /// Goes back from a page to the note.
+    fn close_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Note;
         self.pane.update(cx, |pane, cx| pane.focus(window, cx));
         cx.notify();
     }
@@ -291,7 +353,7 @@ impl Workspace {
     fn show(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let shown = self.pane.update(cx, |pane, cx| pane.open(path, window, cx));
         if shown {
-            self.publishing = false;
+            self.page = Page::Note;
             cx.notify();
             window.set_window_title(path.name());
             self.select_open_note(cx);
@@ -386,8 +448,8 @@ impl Workspace {
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        if self.publishing {
-            return self.close_publications(window, cx);
+        if self.page != Page::Note {
+            return self.close_page(window, cx);
         }
         let Some(path) = self.back.last().cloned() else {
             return;
@@ -672,10 +734,10 @@ impl Render for Workspace {
                             .size_range(px(180.)..px(480.))
                             .child(self.sidebar.clone()),
                     )
-                    .child(resizable_panel().child(if self.publishing {
-                        self.publications.clone().into_any_element()
-                    } else {
-                        self.pane.clone().into_any_element()
+                    .child(resizable_panel().child(match self.page {
+                        Page::Note => self.pane.clone().into_any_element(),
+                        Page::Publications => self.publications.clone().into_any_element(),
+                        Page::Skills => self.skills.clone().into_any_element(),
                     })),
             )
     }
@@ -967,6 +1029,78 @@ mod tests {
         fn read(&self, path: &str) -> String {
             fs::read_to_string(self.dir.path().join(path)).unwrap()
         }
+    }
+
+    /// A window on an empty vault, with a home folder that has Claude Code.
+    fn with_home(cx: &mut TestAppContext) -> (Fixture, TempDir) {
+        let fixture = setup(cx, &[]);
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join(".claude")).unwrap();
+        fixture.run(cx, |workspace, _, cx| {
+            workspace
+                .skills
+                .update(cx, |page, _| page.set_home(home.path()));
+        });
+        (fixture, home)
+    }
+
+    #[gpui_kit::test]
+    fn a_skill_is_made_in_the_vault_and_turned_on_and_off(cx: &mut TestAppContext) {
+        let (fixture, home) = with_home(cx);
+        fixture.act(cx, |window, cx| window.click("skills", cx));
+        fixture.act(cx, |window, cx| window.click("use-suggested", cx));
+        let folder = fixture.dir.path().join("Skills");
+        cx.read(|cx| {
+            let settings = &fixture.workspace.read(cx).settings;
+            assert!(settings.skills().unwrap().ends_with("Skills"));
+        });
+        fixture.act(cx, |window, cx| window.click("new-skill", cx));
+        fixture.act(cx, |window, cx| {
+            window.input("Bad name", cx);
+            window.click("create-skill", cx);
+        });
+        assert!(fs::read_dir(&folder).unwrap().next().is_none());
+        fixture.act(cx, |window, cx| window.click("cancel-skill", cx));
+        fixture.act(cx, |window, cx| window.click("new-skill", cx));
+        fixture.act(cx, |window, cx| {
+            window.input("weekly-review", cx);
+            window.press("enter", cx);
+        });
+        assert_eq!(
+            fixture.open_note(cx).as_deref(),
+            Some("Skills/weekly-review/SKILL.md")
+        );
+
+        let link = home.path().join(".claude/skills/weekly-review");
+        assert!(!link.is_symlink());
+        fixture.act(cx, |window, cx| window.click("skills", cx));
+        fixture.act(cx, |window, cx| window.click("link:weekly-review", cx));
+        assert!(link.join("SKILL.md").is_file());
+        fixture.act(cx, |window, cx| window.click("unlink:weekly-review", cx));
+        assert!(!link.is_symlink());
+        assert!(folder.join("weekly-review/SKILL.md").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn links_to_a_skill_that_is_gone_can_be_removed(cx: &mut TestAppContext) {
+        let (fixture, home) = with_home(cx);
+        fixture.act(cx, |window, cx| window.click("skills", cx));
+        fixture.act(cx, |window, cx| window.click("use-suggested", cx));
+        let skill = fixture.dir.path().join("Skills/old");
+        fs::create_dir(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: old\n---\n").unwrap();
+        fixture.run(cx, Workspace::reload);
+        fixture.act(cx, |window, cx| window.click("link:old", cx));
+        let link = home.path().join(".claude/skills/old");
+        assert!(link.is_symlink());
+        fs::remove_dir_all(&skill).unwrap();
+        fixture.run(cx, Workspace::reload);
+        fixture.act(cx, |window, cx| window.click("clear-leftovers", cx));
+        assert!(!link.is_symlink());
+        fixture.act(cx, |window, cx| {
+            assert!(window.try_find("clear-leftovers").is_none());
+            window.click("skills-done", cx);
+        });
     }
 
     #[gpui_kit::test]
