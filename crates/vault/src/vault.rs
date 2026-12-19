@@ -10,7 +10,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use crate::{Error, FolderPath, NotePath, Result};
+use crate::{Error, FolderPath, Kind, NotePath, Result};
 
 /// Gives every temporary file of this process a distinct name.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -136,16 +136,26 @@ impl Vault {
         Ok((entries, seen))
     }
 
+    /// A document's text. A PDF is refused as not text, without reading it.
     pub fn read(&self, path: &NotePath) -> Result<Note> {
-        let (file, _) = self.checked(path)?;
-        let bytes = read_bytes(path, &file)?;
-        let revision = digest(&bytes);
+        if path.kind() == Kind::Pdf {
+            return Err(Error::NotUtf8(path.clone()));
+        }
+        let (bytes, revision) = self.bytes(path)?;
         let text = String::from_utf8(bytes).map_err(|_| Error::NotUtf8(path.clone()))?;
         Ok(Note {
             path: path.clone(),
             text,
             revision,
         })
+    }
+
+    /// A document's bytes as they are, for one that is not text.
+    pub fn bytes(&self, path: &NotePath) -> Result<(Vec<u8>, Revision)> {
+        let (file, _) = self.checked(path)?;
+        let bytes = read_bytes(path, &file)?;
+        let revision = digest(&bytes);
+        Ok((bytes, revision))
     }
 
     /// Writes a new note, making its folders. Never replaces a file.

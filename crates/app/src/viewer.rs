@@ -1,4 +1,4 @@
-//! A window that shows one web page from the vault.
+//! A window that shows one web page or PDF from the vault.
 
 use std::time::Duration;
 
@@ -8,11 +8,11 @@ use gpui_kit::{
     SharedString, Task, WeakEntity, Window, component::ActiveTheme as _, div, prelude::*,
 };
 use neon_kamio::Client;
-use neon_vault::{NotePath, Revision, Vault, page};
+use neon_vault::{Kind, NotePath, Result, Revision, Vault, page};
 
 use crate::{
     publish::PublishBar,
-    web::{self, Page},
+    web::{self, Content, Page},
     workspace::{Minimize, Quit, Workspace},
 };
 
@@ -33,7 +33,8 @@ pub struct Viewer {
     #[cfg(target_os = "macos")]
     view: Option<Entity<gpui_webview::WebView>>,
     problem: Option<SharedString>,
-    bar: Entity<PublishBar>,
+    /// `None` for a PDF, which Neon does not publish.
+    bar: Option<Entity<PublishBar>>,
     /// The window to ask about quitting, since it may hold unsaved text.
     main: (AnyWindowHandle, WeakEntity<Workspace>),
     focus: FocusHandle,
@@ -63,9 +64,12 @@ impl Viewer {
             }
         });
         let page = Page::new("");
+        let bar = path
+            .is_html()
+            .then(|| cx.new(|_| PublishBar::new(vault.clone(), path.clone(), page.clone(), kamio)));
         let mut viewer = Self {
             shown: None,
-            bar: cx.new(|_| PublishBar::new(vault.clone(), path.clone(), page.clone(), kamio)),
+            bar,
             vault,
             path,
             page,
@@ -83,7 +87,7 @@ impl Viewer {
                 .is_err()
         });
         viewer.read();
-        viewer.bar.update(cx, PublishBar::refresh);
+        viewer.refresh_bar(cx);
         viewer.show(links, window, cx);
         viewer.focus.focus(window, cx);
         viewer
@@ -113,19 +117,23 @@ impl Viewer {
     /// Follows the file to a new place.
     pub fn moved(&mut self, path: NotePath, window: &mut Window, cx: &mut Context<Self>) {
         window.set_window_title(path.name());
-        self.bar.update(cx, |bar, _| bar.moved(path.clone()));
+        if let Some(bar) = &self.bar {
+            bar.update(cx, |bar, _| bar.moved(path.clone()));
+        }
         self.path = path;
     }
 
     pub fn refresh_bar(&self, cx: &mut Context<Self>) {
-        self.bar.update(cx, PublishBar::refresh);
+        if let Some(bar) = &self.bar {
+            bar.update(cx, PublishBar::refresh);
+        }
     }
 
     /// Shows the file again if it changed. One that is gone stays on screen.
     pub fn check_disk(&mut self, cx: &mut Context<Self>) {
         if self.read() {
             // Its text may be newer than what is on Kamio.
-            self.bar.update(cx, PublishBar::refresh);
+            self.refresh_bar(cx);
             #[cfg(target_os = "macos")]
             if let Some(view) = &self.view
                 && let Err(error) = view.read(cx).raw().reload()
@@ -138,11 +146,11 @@ impl Viewer {
 
     /// Reads the file. Returns whether there is something new to show.
     fn read(&mut self) -> bool {
-        match self.vault.read(&self.path) {
-            Ok(file) if self.shown.as_ref() == Some(&file.revision) => false,
-            Ok(file) => {
-                self.page.replace(page(&file.text));
-                self.shown = Some(file.revision);
+        match self.content() {
+            Ok((_, revision)) if self.shown.as_ref() == Some(&revision) => false,
+            Ok((content, revision)) => {
+                self.page.replace(content);
+                self.shown = Some(revision);
                 self.problem = None;
                 true
             }
@@ -152,6 +160,15 @@ impl Viewer {
                 true
             }
         }
+    }
+
+    fn content(&self) -> Result<(Content, Revision)> {
+        if self.path.kind() == Kind::Pdf {
+            let (bytes, revision) = self.vault.bytes(&self.path)?;
+            return Ok((Content::Pdf(bytes.into()), revision));
+        }
+        let file = self.vault.read(&self.path)?;
+        Ok((Content::Html(page(&file.text).into()), file.revision))
     }
 
     #[cfg(target_os = "macos")]
@@ -183,7 +200,7 @@ impl Viewer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        self.problem = Some("Neon shows web pages only on a Mac for now.".into());
+        self.problem = Some("Neon shows web pages and PDFs only on a Mac for now.".into());
     }
 
     #[cfg(target_os = "macos")]
@@ -244,7 +261,7 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::quit))
             .bg(theme.background)
             .text_color(theme.foreground)
-            .children(self.shown.is_some().then(|| self.bar.clone()))
+            .children(self.bar.clone().filter(|_| self.shown.is_some()))
             .children(
                 self.problem
                     .clone()

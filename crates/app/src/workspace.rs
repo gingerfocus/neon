@@ -22,7 +22,7 @@ use gpui_kit::{
     px, size,
 };
 use neon_kamio::Client;
-use neon_vault::{Error, FolderPath, NotePath};
+use neon_vault::{Error, FolderPath, Kind, NotePath};
 use notify::RecommendedWatcher;
 
 use crate::{
@@ -59,7 +59,7 @@ pub struct Workspace {
     reading: Option<Task<()>>,
     /// Something changed while reading, so what is being read may be old.
     stale: bool,
-    /// The windows showing web pages.
+    /// The windows showing web pages and PDFs.
     viewers: Vec<(AnyWindowHandle, WeakEntity<Viewer>)>,
     /// The page whose window is on its way, so a double click opens only one.
     opening: Option<NotePath>,
@@ -237,11 +237,7 @@ impl Workspace {
             SidebarEvent::Move { item, to } => self.move_into(item, to, window, cx),
             SidebarEvent::Rename { item, name } => {
                 let to = match item {
-                    // A web page stays one, however its new name is typed.
-                    Item::Note(path) if path.is_html() && !name.ends_with(".html") => {
-                        note_named(&folder_of(path), &format!("{name}.html")).map(Item::Note)
-                    }
-                    Item::Note(path) => note_named(&folder_of(path), name).map(Item::Note),
+                    Item::Note(path) => renamed(path, name).map(Item::Note),
                     Item::Folder(path) => {
                         folder_named(&path.parent().unwrap_or_default(), name).map(Item::Folder)
                     }
@@ -299,10 +295,10 @@ impl Workspace {
         shown
     }
 
-    /// Opens a note and remembers the one before it, for Back. A web page opens in
-    /// a window of its own instead.
+    /// Opens a note and remembers the one before it, for Back. A web page or
+    /// a PDF opens in a window of its own instead.
     pub fn visit(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
-        if path.is_html() {
+        if path.kind() != Kind::Markdown {
             return self.open_page(path, window, cx);
         }
         let before = self.pane.read(cx).path().cloned();
@@ -314,7 +310,7 @@ impl Workspace {
         }
     }
 
-    /// Shows a web page, in the window that already has it if there is one.
+    /// Shows a web page or a PDF, in the window that already has it if there is one.
     fn open_page(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
         let mut found = false;
         self.for_viewers(cx, |viewer, window, _| {
@@ -547,6 +543,9 @@ impl Workspace {
 
     /// Makes an empty note and opens it. Opens the one that is there, if any.
     fn create(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
+        if path.kind() == Kind::Pdf {
+            return notice("Neon cannot make a PDF.".into(), window, cx);
+        }
         if !self.pane.update(cx, |pane, cx| pane.save(cx)) {
             return;
         }
@@ -712,6 +711,18 @@ fn folder_of(path: &NotePath) -> FolderPath {
 fn note_named(folder: &FolderPath, name: &str) -> Option<NotePath> {
     let name = name.strip_suffix(".md").unwrap_or(name);
     folder.note(&tidy(name)?).ok()
+}
+
+/// The path after the user renames `path` to `name`. A web page or a PDF stays one,
+/// however its new name is typed.
+fn renamed(path: &NotePath, name: &str) -> Option<NotePath> {
+    let folder = folder_of(path);
+    let to = note_named(&folder, name)?;
+    if to.kind() == path.kind() || path.kind() == Kind::Markdown {
+        return Some(to);
+    }
+    let (_, ending) = path.name().rsplit_once('.')?;
+    note_named(&folder, &format!("{name}.{ending}"))
 }
 
 /// The path for a folder the user names, by the same rules.
@@ -1233,6 +1244,47 @@ mod tests {
             assert!(window.try_find("note:Other.md").is_some());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_pdf_opens_in_a_window_without_a_publish_bar(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("A.md", "[[Paper.pdf]]")]);
+        fs::write(fixture.dir.path().join("Paper.pdf"), b"%PDF-1.7\n\xff").unwrap();
+        fixture.run(cx, |workspace, window, cx| workspace.reload(window, cx));
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.visit(&note("A.md"), window, cx);
+        });
+        fixture.act(cx, |window, cx| window.press("cmd-enter", cx));
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(fixture.open_note(cx).unwrap(), "A.md");
+        let viewer = windows.into_iter().find(|&it| it != fixture.window);
+        cx.update_window(viewer.unwrap(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("publish").is_none());
+        })
+        .unwrap();
+        fixture.ask(
+            cx,
+            SidebarEvent::CreateNote {
+                folder: FolderPath::root(),
+                name: "New.pdf".into(),
+            },
+        );
+        assert!(!fixture.dir.path().join("New.pdf").exists());
+    }
+
+    #[test]
+    fn a_page_or_a_pdf_keeps_its_ending_when_renamed() {
+        for (path, name, to) in [
+            ("F/A.html", "B", "F/B.html"),
+            ("F/A.html", "B.html", "F/B.html"),
+            ("F/A.PDF", "B", "F/B.PDF"),
+            ("F/A.pdf", "v1.2", "F/v1.2.pdf"),
+            ("F/A.md", "B", "F/B.md"),
+        ] {
+            assert_eq!(renamed(&note(path), name), Some(note(to)), "{path} {name}");
+        }
     }
 
     #[test]

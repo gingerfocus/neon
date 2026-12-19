@@ -4,17 +4,41 @@ use crate::{Error, Result};
 
 /// A document's path from the vault root, such as `Projects/Orbits/Notes.md`.
 ///
-/// It is a Markdown note if it ends in `.md`, or a web page if it ends in
-/// `.html`. Always `/`-separated, with no empty, `.`, `..` or hidden component,
+/// Its ending says what [`Kind`] it is. Always `/`-separated, with no empty, `.`, `..` or hidden component,
 /// so joining one to the root cannot leave the vault.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NotePath(String);
+
+/// What a document is, by its file's ending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Markdown,
+    /// A web page.
+    Html,
+    /// Not text: [`crate::Vault::read`] refuses it, [`crate::Vault::bytes`] does not.
+    Pdf,
+}
+
+impl Kind {
+    /// `None` for a file that is not a document. `.pdf` may be in any case, since
+    /// those files come from elsewhere.
+    fn of(name: &str) -> Option<Self> {
+        if name.ends_with(".md") {
+            Some(Self::Markdown)
+        } else if name.ends_with(".html") {
+            Some(Self::Html)
+        } else {
+            let (_, ending) = name.rsplit_once('.')?;
+            ending.eq_ignore_ascii_case("pdf").then_some(Self::Pdf)
+        }
+    }
+}
 
 impl NotePath {
     pub fn new(path: impl Into<String>) -> Result<Self> {
         let path = path.into();
         let visible = path.split('/').all(is_visible_name);
-        if visible && (path.ends_with(".md") || path.ends_with(".html")) {
+        if visible && Kind::of(&path).is_some() {
             Ok(Self(path))
         } else {
             Err(Error::InvalidPath(path))
@@ -25,14 +49,18 @@ impl NotePath {
         &self.0
     }
 
-    /// Whether this is a web page rather than a Markdown note.
-    pub fn is_html(&self) -> bool {
-        self.0.ends_with(".html")
+    pub fn kind(&self) -> Kind {
+        Kind::of(&self.0).expect("checked when the path was made")
     }
 
-    /// The name links use: the file name, without `.md` for a note. A web page
-    /// keeps its ending, as in `[[Report.html]]`, so it never shares a name with
-    /// a note.
+    /// Whether this is a web page.
+    pub fn is_html(&self) -> bool {
+        self.kind() == Kind::Html
+    }
+
+    /// The name links use: the file name, without `.md` for a note. Any other
+    /// document keeps its ending, as in `[[Report.html]]`, so it never shares a
+    /// name with a note.
     pub fn name(&self) -> &str {
         let file = self.0.rsplit('/').next().unwrap_or(&self.0);
         file.strip_suffix(".md").unwrap_or(file)
@@ -93,9 +121,9 @@ impl FolderPath {
     }
 
     /// The document called `name` in this folder, where `name` is as
-    /// [`NotePath::name`] gives it: one without `.html` is a note.
+    /// [`NotePath::name`] gives it: one without another document's ending is a note.
     pub fn note(&self, name: &str) -> Result<NotePath> {
-        if name.ends_with(".html") {
+        if !matches!(Kind::of(name), None | Some(Kind::Markdown)) {
             return NotePath::new(self.join(name));
         }
         NotePath::new(format!("{}.md", self.join(name)))
@@ -167,6 +195,19 @@ mod tests {
             "Other/Report.html"
         );
         assert!(!folder.note("Report").unwrap().is_html());
+    }
+
+    #[test]
+    fn a_pdf_is_a_document_whatever_the_case_of_its_ending() {
+        for name in ["Paper.pdf", "SCAN 12.PDF"] {
+            let path = FolderPath::root().note(name).unwrap();
+            assert_eq!((path.kind(), path.name()), (Kind::Pdf, name));
+        }
+        assert_eq!(
+            NotePath::new("Paper.pdf.md").unwrap().kind(),
+            Kind::Markdown
+        );
+        assert!(NotePath::new("Work/.pdf").is_err());
     }
 
     #[test]

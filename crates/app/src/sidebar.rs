@@ -39,7 +39,7 @@ use gpui_kit::{
     ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled, Subscription,
     TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, size,
 };
-use neon_vault::{FolderPath, INBOX, InboxItem, NotePath};
+use neon_vault::{FolderPath, INBOX, InboxItem, Kind, NotePath};
 
 use crate::library::Library;
 
@@ -844,7 +844,7 @@ impl Sidebar {
         })
         .child(glyph_slot(None))
         // It opens in a window of its own, so it does not look like a note.
-        .child(glyph_slot(path.is_html().then_some(IconName::Globe)))
+        .child(glyph_slot(kind_icon(path)))
         .child(name_text(path.name()))
         .context_menu(menu)
         .into_any_element()
@@ -1510,6 +1510,15 @@ pub(crate) fn inbox_meta(item: &InboxItem, now: SystemTime) -> String {
     match item.provenance.as_ref().map(|known| known.agent.trim()) {
         Some(agent) if !agent.is_empty() => format!("{agent} · {when}"),
         _ => when,
+    }
+}
+
+/// The icon of a document that opens in a window of its own.
+fn kind_icon(path: &NotePath) -> Option<IconName> {
+    match path.kind() {
+        Kind::Markdown => None,
+        Kind::Html => Some(IconName::Globe),
+        Kind::Pdf => Some(IconName::FileText),
     }
 }
 

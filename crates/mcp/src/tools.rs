@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use neon_vault::{
-    Entry, Error as VaultError, Format, INBOX, Index, Names, NewAsset, NotePath, Outgoing,
+    Entry, Error as VaultError, Format, INBOX, Index, Kind, Names, NewAsset, NotePath, Outgoing,
     Provenance, Resolution, Revision, Vault,
 };
 use serde_json::{Map, Value, json};
@@ -36,7 +36,7 @@ pub fn definitions() -> Value {
             "Search notes",
             "Finds notes whose name or text contains every word of the query, ignoring case. \
              Use it before writing to find notes to read and link to. Pages are searched by the \
-             text a reader sees. Each result is a path, with the line number and matching text \
+             text a reader sees, and PDFs by name only. Each result is a path, with the line number and matching text \
              when the text matched.",
             json!({
                 "query": {"type": "string", "description": "Words to look for; a note must contain all of them."},
@@ -266,6 +266,12 @@ fn search(vault: &Vault, arguments: &Arguments) -> Outcome {
 fn read(vault: &Vault, arguments: &Arguments) -> Outcome {
     let args = Args::new(arguments, &["note"])?;
     let path = resolve(vault, args.text("note")?)?;
+    if path.kind() == Kind::Pdf {
+        return Err(Failed(format!(
+            "{path} is a PDF, and Neon does not read its text. If you can open files, it is at {}.",
+            vault.root().join(path.as_str()).display()
+        )));
+    }
     let note = vault.read(&path)?;
     let mut head = vec![
         format!("path: {}", note.path),
@@ -630,6 +636,21 @@ mod tests {
     fn unknown_tool_is_not_called() {
         let (_dir, vault) = vault();
         assert!(call(&vault, "delete", &Arguments::new()).is_none());
+    }
+
+    #[test]
+    fn a_pdf_is_found_by_name_and_read_points_to_its_file() {
+        let (dir, vault) = vault();
+        std::fs::write(dir.path().join("Split burns.pdf"), b"%PDF-1.7\n\xff").unwrap();
+        make(&vault, "Notes.md", "From [[Split burns.pdf]].");
+        let found = run(&vault, "search", json!({"query": "burns.pdf"}));
+        assert!(text(&found).contains("Split burns.pdf: Split burns.pdf"));
+        let links = run(&vault, "links", json!({"note": "Split burns.pdf"}));
+        assert!(text(&links).contains("Notes.md:1"), "{}", text(&links));
+        let read = run(&vault, "read", json!({"note": "Split burns.pdf"}));
+        assert!(is_error(&read));
+        let file = vault.root().join("Split burns.pdf");
+        assert!(text(&read).contains(file.to_str().unwrap()));
     }
 
     #[test]
