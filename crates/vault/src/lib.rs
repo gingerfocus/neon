@@ -6,12 +6,15 @@
 //! [`Revision`] they were based on.
 
 mod error;
+mod front_matter;
+mod inbox;
 mod index;
 mod link;
 mod path;
 mod vault;
 
 pub use error::{Error, Result};
+pub use inbox::{INBOX, InboxItem, NewAsset, PROJECTS, Project, Provenance};
 pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution};
 pub use link::{Link, links};
 pub use path::NotePath;

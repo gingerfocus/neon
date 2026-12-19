@@ -17,6 +17,12 @@ pub enum Error {
         current: Revision,
     },
     NotUtf8(NotePath),
+    /// A title, project or source name that cannot be used as a file name or link.
+    InvalidName(String),
+    /// The note was not published by an agent, so an agent may not change it.
+    NotAsset(NotePath),
+    /// Asset text must not bring its own front matter; Neon writes it.
+    HasFrontMatter,
     Io(PathBuf, io::Error),
 }
 
@@ -31,6 +37,9 @@ impl fmt::Display for Error {
                 "{path} changed since it was read; it is now at revision {current}"
             ),
             Self::NotUtf8(path) => write!(f, "{path} is not UTF-8 text"),
+            Self::InvalidName(name) => write!(f, "not a usable name: {name:?}"),
+            Self::NotAsset(path) => write!(f, "{path} was not published by an agent"),
+            Self::HasFrontMatter => write!(f, "leave out the front matter; send only the body"),
             Self::Io(path, error) => write!(f, "{}: {error}", path.display()),
         }
     }
