@@ -71,6 +71,18 @@ The text takes Vim keys. Turn them off with View › Vim Keys; Neon remembers it
 
 There are no macros, marks, folds or block selection yet.
 
+## Web pages
+
+A vault can hold `.html` documents too, for work that needs charts or interaction.
+Each opens in a window of its own, drawn by the system's web view. The web view starts
+with the window and ends with it, so pages cost no memory while none is open.
+
+A page may come from an agent, so it is kept apart: its own scripts and styles run,
+but it cannot use the network, read your files or store anything. Links to the web ask
+before they open in your browser. Write a link to a page as `[[Report.html]]`.
+
+This needs a Mac for now.
+
 ## Folders
 
 | Folder | What it holds |
@@ -79,7 +91,7 @@ There are no macros, marks, folds or block selection yet.
 | Anywhere else | Your notes, however you like to keep them |
 
 An agent's document is a normal note. Its front matter says who made it, when, and
-which notes it was based on.
+which notes it was based on. In a web page, a comment at the top says the same.
 
 ## Connect an agent
 
@@ -99,7 +111,7 @@ server uses the vault you chose in Neon, and follows when you open another.
 | `read` | Returns a note and its revision |
 | `links` | Shows links out, links in, and links that lead nowhere |
 | `list` | Shows the inbox and the folders |
-| `publish` | Puts a new document in the inbox |
+| `publish` | Puts a new document in the inbox, as Markdown or a web page |
 | `update` | Replaces the body of a document an agent published |
 
 ## Layout

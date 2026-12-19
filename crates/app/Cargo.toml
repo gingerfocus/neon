@@ -23,6 +23,9 @@ trash = "5.4.2"
 # Compiles shaders at launch, so building does not need the full Xcode.
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
+# Shows web pages with the system's WebKit.
+gpui-webview = "=1.0.0"
+wry = { version = "0.57.3", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { version = "=1.0.0", features = ["test-support"] }

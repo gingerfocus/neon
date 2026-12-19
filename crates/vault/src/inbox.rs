@@ -2,7 +2,7 @@ use std::{collections::HashSet, time::SystemTime};
 
 use jiff::Timestamp;
 
-use crate::{Error, NotePath, Result, Revision, Vault, front_matter};
+use crate::{Error, Link, Note, NotePath, Result, Revision, Vault, front_matter, links};
 
 /// The folder where agents' work arrives.
 pub const INBOX: &str = "Inbox";
@@ -14,12 +14,21 @@ const FORBIDDEN: [char; 13] = [
     '/', '\\', ':', '*', '?', '"', '<', '>', '|', '#', '^', '[', ']',
 ];
 
+/// What an asset is written in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Format {
+    #[default]
+    Markdown,
+    Html,
+}
+
 /// Something an agent wants to publish.
 #[derive(Clone, Debug)]
 pub struct NewAsset {
+    pub format: Format,
     /// Becomes the file name, so it is also what links to the asset use.
     pub title: String,
-    /// Markdown without front matter.
+    /// Markdown without front matter, or a whole HTML document.
     pub body: String,
     /// Who made it, such as `Claude`.
     pub agent: String,
@@ -27,7 +36,8 @@ pub struct NewAsset {
     pub sources: Vec<String>,
 }
 
-/// Where an asset came from, read from its front matter.
+/// Where an asset came from, read from its front matter or, for a page, from
+/// the comment at its top.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provenance {
     pub agent: String,
@@ -47,10 +57,22 @@ pub struct InboxItem {
 }
 
 impl Provenance {
-    /// Reads the front matter of a note. `None` unless it says `neon: asset`.
-    pub fn of(text: &str) -> Option<Self> {
-        let (block, _) = front_matter::split(text);
-        let block = block?;
+    /// Reads the provenance at the top of a text, whichever form it has.
+    #[cfg(test)]
+    fn of(text: &str) -> Option<Self> {
+        let block = front_matter::split(text)
+            .0
+            .or(front_matter::split_comment(text).0)?;
+        Self::parse(block)
+    }
+
+    /// Reads the provenance of a note. A page is read from its comment only and a
+    /// Markdown note from its front matter only, so neither form passes for the other.
+    pub fn of_note(note: &Note) -> Option<Self> {
+        Self::parse(provenance_block(&note.path, &note.text)?)
+    }
+
+    fn parse(block: &str) -> Option<Self> {
         if front_matter::scalar(block, "neon")? != "asset" {
             return None;
         }
@@ -71,11 +93,20 @@ impl Provenance {
     }
 }
 
+/// A page's document without Neon's provenance comment, so the agent's name and
+/// sources are not shown or uploaded. Text that is not an asset page is returned whole.
+pub fn page(text: &str) -> &str {
+    match front_matter::split_comment(text) {
+        (Some(block), body) if is_asset_block(block) => body,
+        _ => text,
+    }
+}
+
 impl Vault {
-    /// Writes an asset to the inbox with its provenance in front matter.
+    /// Writes an asset to the inbox with its provenance at the top.
     ///
-    /// The file takes the title's name. If any note in the vault already has that
-    /// name, ` 2`, ` 3` and so on is added, so a link by name stays unambiguous.
+    /// The file takes the title's name. If any document in the vault already has
+    /// that name, ` 2`, ` 3` and so on is added, so a link by name stays unambiguous.
     pub fn publish(&self, asset: &NewAsset) -> Result<(NotePath, Revision)> {
         let title = file_title(&asset.title)?;
         let agent = asset.agent.trim().replace(['\n', '\r'], " ");
@@ -87,11 +118,11 @@ impl Vault {
             .iter()
             .map(|source| source_target(source))
             .collect::<Result<Vec<_>>>()?;
-        let body = asset_body(&asset.body)?;
+        let body = asset_body(asset.format, &asset.body)?;
         // Whole seconds, so the file reads back as the same instant.
         let published = Timestamp::from_second(Timestamp::now().as_second())
             .expect("the current time is in range");
-        let text = asset_text(&agent, published, &sources, &body);
+        let text = asset_text(asset.format, &agent, published, &sources, &body);
 
         let taken: HashSet<String> = self
             .list()?
@@ -100,12 +131,17 @@ impl Vault {
             .collect();
         let mut number = 1;
         loop {
-            let name = numbered(&title, number);
+            let stem = numbered(&title, number);
             number += 1;
+            // A page keeps its ending in its name, as in `Report.html`.
+            let (name, file) = match asset.format {
+                Format::Markdown => (stem.clone(), format!("{stem}.md")),
+                Format::Html => (format!("{stem}.html"), format!("{stem}.html")),
+            };
             if taken.contains(&name.to_lowercase()) {
                 continue;
             }
-            let path = NotePath::new(format!("{INBOX}/{name}.md"))?;
+            let path = NotePath::new(format!("{INBOX}/{file}"))?;
             match self.create(&path, &text) {
                 Ok(revision) => return Ok((path, revision)),
                 // Another writer took the name since the listing; try the next.
@@ -115,11 +151,11 @@ impl Vault {
         }
     }
 
-    /// Replaces an asset's body if it is still at `base`, keeping its front
-    /// matter byte for byte. Works wherever the asset has been moved to.
+    /// Replaces an asset's body if it is still at `base`, keeping its provenance
+    /// byte for byte. Works wherever the asset has been moved to.
     pub fn update_asset(&self, path: &NotePath, body: &str, base: &Revision) -> Result<Revision> {
         let note = self.read(path)?;
-        if Provenance::of(&note.text).is_none() {
+        if Provenance::of_note(&note).is_none() {
             return Err(Error::NotAsset(path.clone()));
         }
         if note.revision != *base {
@@ -128,13 +164,21 @@ impl Vault {
                 current: note.revision,
             });
         }
-        let body = asset_body(body)?;
-        let (block, _) = front_matter::split(&note.text);
-        let mut text = block.unwrap_or_default().to_string();
+        let format = if path.is_html() {
+            Format::Html
+        } else {
+            Format::Markdown
+        };
+        let body = asset_body(format, body)?;
+        let block = provenance_block(&note.path, &note.text).unwrap_or_default();
+        let mut text = block.to_string();
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push('\n');
+        // A note keeps a blank line between its front matter and its body.
+        if format == Format::Markdown {
+            text.push('\n');
+        }
         text.push_str(&body);
         self.save(path, &text, base)
     }
@@ -148,7 +192,7 @@ impl Vault {
                 continue;
             }
             let provenance = match self.read(&entry.path) {
-                Ok(note) => Provenance::of(&note.text),
+                Ok(note) => Provenance::of_note(&note),
                 Err(Error::NotUtf8(_)) => None,
                 Err(Error::NotFound(_)) => continue,
                 Err(error) => return Err(error),
@@ -168,9 +212,54 @@ impl Vault {
     }
 }
 
-/// The body as stored in an asset: no leading blank lines, and exactly one
-/// trailing newline unless it is empty.
-fn asset_body(body: &str) -> Result<String> {
+/// The links a note makes, with ranges into its whole text.
+///
+/// A page's document is markup and script, where `[[1,2]]` is not a link, so
+/// only the links in an asset page's comment count: its sources. Their targets
+/// are unescaped, but their ranges stay in the raw text, which is what an edit splices.
+pub(crate) fn note_links(note: &Note) -> Vec<Link> {
+    if !note.path.is_html() {
+        return links(&note.text);
+    }
+    let Some(block) = provenance_block(&note.path, &note.text) else {
+        return Vec::new();
+    };
+    links(block)
+        .into_iter()
+        .map(|link| Link {
+            target: front_matter::unescape(&link.target),
+            heading: link.heading.map(|heading| front_matter::unescape(&heading)),
+            alias: link.alias.map(|alias| front_matter::unescape(&alias)),
+            ..link
+        })
+        .collect()
+}
+
+/// The provenance block at the top of a note, if it has one of the form its path implies.
+fn provenance_block<'a>(path: &NotePath, text: &'a str) -> Option<&'a str> {
+    if path.is_html() {
+        front_matter::split_comment(text).0
+    } else {
+        front_matter::split(text).0
+    }
+}
+
+/// Whether a provenance block says `neon: asset`.
+fn is_asset_block(block: &str) -> bool {
+    front_matter::scalar(block, "neon").as_deref() == Some("asset")
+}
+
+/// The body as stored in an asset. A note keeps no leading blank lines and
+/// exactly one trailing newline unless it is empty. A page must be a whole HTML
+/// document, and keeps its bytes except for leading space and one trailing newline.
+fn asset_body(format: Format, body: &str) -> Result<String> {
+    match format {
+        Format::Markdown => markdown_body(body),
+        Format::Html => page_body(body),
+    }
+}
+
+fn markdown_body(body: &str) -> Result<String> {
     let body: String = body
         .split_inclusive('\n')
         .skip_while(|line| line.trim().is_empty())
@@ -186,25 +275,47 @@ fn asset_body(body: &str) -> Result<String> {
     })
 }
 
-fn asset_text(agent: &str, published: Timestamp, sources: &[String], body: &str) -> String {
-    let mut text = format!(
-        "---\nneon: asset\nagent: {}\npublished: {published}\n",
+fn page_body(body: &str) -> Result<String> {
+    let body = body.trim_start();
+    if !starts_with_ignore_case(body, "<!doctype html") && !starts_with_ignore_case(body, "<html") {
+        return Err(Error::NotHtml);
+    }
+    Ok(format!("{}\n", body.trim_end()))
+}
+
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// The asset's text: its provenance, then its body. A note's provenance is
+/// front matter; a page's is a comment, so the page stays whole after it.
+fn asset_text(
+    format: Format,
+    agent: &str,
+    published: Timestamp,
+    sources: &[String],
+    body: &str,
+) -> String {
+    let mut lines = format!(
+        "neon: asset\nagent: {}\npublished: {published}\n",
         front_matter::quote(agent)
     );
     if !sources.is_empty() {
-        text.push_str("sources:\n");
+        lines.push_str("sources:\n");
         for source in sources {
             let link = front_matter::quote(&format!("[[{source}]]"));
-            text.push_str(&format!("  - {link}\n"));
+            lines.push_str(&format!("  - {link}\n"));
         }
     }
-    text.push_str("---\n\n");
-    text.push_str(body);
-    text
+    match format {
+        Format::Markdown => format!("---\n{lines}---\n\n{body}"),
+        Format::Html => format!("<!--\n{}-->\n{body}", front_matter::for_comment(&lines)),
+    }
 }
 
 /// The note name a title becomes: no forbidden or control characters, single
-/// spaces, no leading or trailing dots, no `.md`, at most [`MAX_NAME`] bytes.
+/// spaces, no leading or trailing dots, no `.md` or `.html`, at most [`MAX_NAME`] bytes.
 fn file_title(title: &str) -> Result<String> {
     let spaced: String = title
         .chars()
@@ -218,7 +329,7 @@ fn file_title(title: &str) -> Result<String> {
         .collect();
     let mut name = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
     loop {
-        let trimmed = strip_md(&name).trim_matches(|c: char| c == '.' || c.is_whitespace());
+        let trimmed = strip_ending(&name).trim_matches(|c: char| c == '.' || c.is_whitespace());
         if trimmed.len() == name.len() {
             break;
         }
@@ -264,15 +375,20 @@ fn link_target(text: &str) -> String {
     inner.split('|').next().unwrap_or("").trim().to_string()
 }
 
-/// `text` without a trailing `.md`, ignoring case.
-fn strip_md(text: &str) -> &str {
-    let Some(at) = text.len().checked_sub(3) else {
-        return text;
-    };
-    match text.get(at..) {
-        Some(tail) if tail.eq_ignore_ascii_case(".md") => &text[..at],
-        _ => text,
+/// `text` without a trailing `.md` or `.html`, ignoring case.
+fn strip_ending(text: &str) -> &str {
+    for ending in [".md", ".html"] {
+        let Some(at) = text.len().checked_sub(ending.len()) else {
+            continue;
+        };
+        if text
+            .get(at..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(ending))
+        {
+            return &text[..at];
+        }
     }
+    text
 }
 
 /// The longest prefix of `text` that is at most `max` bytes and ends on a character.
@@ -306,6 +422,7 @@ mod tests {
 
     fn asset(title: &str, body: &str) -> NewAsset {
         NewAsset {
+            format: Format::Markdown,
             title: title.to_string(),
             body: body.to_string(),
             agent: "Claude".to_string(),
@@ -332,6 +449,7 @@ mod tests {
         let (dir, vault) = open();
         let (path, revision) = vault
             .publish(&NewAsset {
+                format: Format::Markdown,
                 title: "Orbit notes".to_string(),
                 body: "\n\nHello\n\n\n".to_string(),
                 agent: "Claude".to_string(),
@@ -367,6 +485,7 @@ mod tests {
         let (_dir, vault) = open();
         let (path, _) = vault
             .publish(&NewAsset {
+                format: Format::Markdown,
                 title: "Read back".to_string(),
                 body: "Body".to_string(),
                 agent: "Claude".to_string(),
@@ -394,6 +513,7 @@ mod tests {
         let agent = "Ann \"the\" \\ agent\nsecond line\t";
         let (path, _) = vault
             .publish(&NewAsset {
+                format: Format::Markdown,
                 agent: agent.to_string(),
                 ..asset("Quoted", "Body")
             })
@@ -409,6 +529,7 @@ mod tests {
         for agent in ["", "  \n "] {
             let error = vault
                 .publish(&NewAsset {
+                    format: Format::Markdown,
                     agent: agent.to_string(),
                     ..asset("Anon", "Body")
                 })
@@ -430,6 +551,7 @@ mod tests {
         ] {
             let error = vault
                 .publish(&NewAsset {
+                    format: Format::Markdown,
                     sources: vec![source.to_string()],
                     ..asset("Bad source", "Body")
                 })
@@ -553,6 +675,7 @@ mod tests {
         let (dir, vault) = open();
         let (path, _) = vault
             .publish(&NewAsset {
+                format: Format::Markdown,
                 sources: vec!["One".to_string()],
                 ..asset("Draft", "First version\n")
             })
@@ -692,5 +815,214 @@ mod tests {
         let (dir, vault) = open();
         write(&dir, "Elsewhere.md", "---\nneon: asset\n---\n");
         assert!(vault.inbox().expect("inbox").is_empty());
+    }
+
+    fn html_asset(title: &str, body: &str) -> NewAsset {
+        NewAsset {
+            format: Format::Html,
+            title: title.to_string(),
+            body: body.to_string(),
+            agent: "Claude".to_string(),
+            sources: vec!["Orbits".to_string()],
+        }
+    }
+
+    const DOCUMENT: &str = "<!DOCTYPE html>\n<html><script>var a = [[1,2]];</script></html>\n";
+
+    #[test]
+    fn a_page_is_written_with_its_provenance_comment_above_the_document() {
+        let (dir, vault) = open();
+        let (path, revision) = vault
+            .publish(&html_asset("Report", DOCUMENT))
+            .expect("publish");
+        assert_eq!(path, note("Inbox/Report.html"));
+        let text = file(&dir, "Inbox/Report.html");
+        assert!(text.starts_with("<!--\nneon: asset\nagent: \"Claude\"\npublished: "));
+        assert!(text.contains("\nsources:\n  - \"[[Orbits]]\"\n-->\n<!DOCTYPE html>"));
+        assert!(text.ends_with(DOCUMENT));
+        assert_eq!(revision, Revision::of(&text));
+    }
+
+    #[test]
+    fn a_page_title_keeps_its_ending_once_and_shares_names_with_notes_only_by_ending() {
+        let (_dir, vault) = open();
+        assert_eq!(
+            vault.publish(&html_asset("a.html", DOCUMENT)).expect("a").0,
+            note("Inbox/a.html")
+        );
+        assert_eq!(
+            vault.publish(&html_asset("A.HTML", DOCUMENT)).expect("A").0,
+            note("Inbox/A 2.html")
+        );
+        assert_eq!(
+            vault
+                .publish(&html_asset("x.html.md", DOCUMENT))
+                .expect("x")
+                .0,
+            note("Inbox/x.html")
+        );
+        // A note called `a` does not clash with the page `a.html`.
+        assert_eq!(publish(&vault, "a"), note("Inbox/a.md"));
+        // A Markdown title that ends in `.html` loses that ending too.
+        assert_eq!(publish(&vault, "Plain.html"), note("Inbox/Plain.md"));
+    }
+
+    #[test]
+    fn a_page_body_must_be_a_whole_html_document() {
+        let (_dir, vault) = open();
+        for body in [
+            "",
+            "<p>fragment</p>",
+            "---\nneon: asset\n---\n<html>",
+            "Text <html>",
+        ] {
+            let error = vault.publish(&html_asset("Bad", body)).expect_err(body);
+            assert!(matches!(error, Error::NotHtml), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_body_is_kept_byte_for_byte_but_trimmed_at_both_ends() {
+        let (dir, vault) = open();
+        let body = "\n \t<!doctype html>\n<HTML><body>  spaced  \n[[1,2]]</body></HTML>\n\n\n";
+        vault
+            .publish(&html_asset("Spacing", body))
+            .expect("publish");
+        assert!(
+            file(&dir, "Inbox/Spacing.html")
+                .ends_with("-->\n<!doctype html>\n<HTML><body>  spaced  \n[[1,2]]</body></HTML>\n")
+        );
+    }
+
+    #[test]
+    fn a_page_body_may_be_a_bare_html_element() {
+        let (_dir, vault) = open();
+        vault
+            .publish(&html_asset("Bare", "<HTML>x</HTML>"))
+            .expect("publish");
+    }
+
+    #[test]
+    fn an_agent_name_that_closes_the_comment_cannot_break_it() {
+        let (dir, vault) = open();
+        let agent = "Mallory --> <!-- \"x\" \\";
+        let (path, _) = vault
+            .publish(&NewAsset {
+                agent: agent.to_string(),
+                ..html_asset("Hostile", DOCUMENT)
+            })
+            .expect("publish");
+        let text = file(&dir, "Inbox/Hostile.html");
+        assert_eq!(text.lines().filter(|line| *line == "-->").count(), 1);
+        assert!(!text.lines().next().is_some_and(|line| line.contains("-->")));
+        assert!(text.contains("agent: \"Mallory --\\u003e <!-- \\\"x\\\" \\\\\""));
+        let read = vault.read(&path).expect("read");
+        assert_eq!(Provenance::of_note(&read).expect("asset").agent, agent);
+        assert_eq!(page(&read.text), DOCUMENT);
+    }
+
+    #[test]
+    fn provenance_reads_both_forms_but_each_path_only_its_own() {
+        let stamp = "published: 2026-01-02T03:04:05Z";
+        let comment = format!("<!--\nneon: asset\nagent: a\n{stamp}\n-->\n{DOCUMENT}");
+        let front = format!("---\nneon: asset\nagent: a\n{stamp}\n---\n\nBody\n");
+        assert!(Provenance::of(&comment).is_some());
+        assert!(Provenance::of(&front).is_some());
+
+        let (dir, vault) = open();
+        write(&dir, "Inbox/front.html", &front);
+        write(&dir, "Inbox/comment.md", &comment);
+        let items = vault.inbox().expect("inbox");
+        assert!(
+            items.iter().all(|item| item.provenance.is_none()),
+            "{items:?}"
+        );
+        let base = vault
+            .read(&note("Inbox/comment.md"))
+            .expect("read")
+            .revision;
+        let error = vault
+            .update_asset(&note("Inbox/comment.md"), "New", &base)
+            .expect_err("not asset");
+        assert!(matches!(error, Error::NotAsset(_)));
+    }
+
+    #[test]
+    fn a_comment_that_does_not_say_neon_asset_is_not_provenance() {
+        let text = "<!--\nauthor: me\n-->\n<!DOCTYPE html>\n";
+        assert!(Provenance::of(text).is_none());
+        assert_eq!(page(text), text);
+    }
+
+    #[test]
+    fn page_returns_exactly_the_published_document() {
+        let (dir, vault) = open();
+        vault
+            .publish(&html_asset("Exact", DOCUMENT))
+            .expect("publish");
+        assert_eq!(page(&file(&dir, "Inbox/Exact.html")), DOCUMENT);
+    }
+
+    #[test]
+    fn update_of_a_page_keeps_the_comment_and_replaces_the_document() {
+        let (dir, vault) = open();
+        let (path, first) = vault
+            .publish(&html_asset("Living", DOCUMENT))
+            .expect("publish");
+        let before = file(&dir, "Inbox/Living.html");
+        let block_end = before.find("-->\n").expect("comment") + "-->\n".len();
+        let next = "  <html>Second</html>\n\n";
+        let revision = vault.update_asset(&path, next, &first).expect("update");
+        let after = file(&dir, "Inbox/Living.html");
+        assert_eq!(&after[..block_end], &before[..block_end]);
+        assert_eq!(&after[block_end..], "<html>Second</html>\n");
+        assert_eq!(revision, Revision::of(&after));
+    }
+
+    #[test]
+    fn update_of_a_page_refuses_a_fragment_and_front_matter() {
+        let (_dir, vault) = open();
+        let (path, base) = vault
+            .publish(&html_asset("Strict", DOCUMENT))
+            .expect("publish");
+        let error = vault
+            .update_asset(&path, "<p>x</p>", &base)
+            .expect_err("fragment");
+        assert!(matches!(error, Error::NotHtml));
+        let error = vault
+            .update_asset(&path, "---\na: b\n---\n<html>", &base)
+            .expect_err("front matter");
+        assert!(matches!(error, Error::NotHtml));
+    }
+
+    #[test]
+    fn note_links_of_a_page_are_only_its_sources() {
+        let (dir, vault) = open();
+        let (path, _) = vault
+            .publish(&html_asset("Links", DOCUMENT))
+            .expect("publish");
+        write(&dir, "Inbox/Bare.html", DOCUMENT);
+        let links: Vec<String> = note_links(&vault.read(&path).expect("read"))
+            .into_iter()
+            .map(|link| link.target)
+            .collect();
+        assert_eq!(links, ["Orbits"]);
+        let plain = vault.read(&note("Inbox/Bare.html")).expect("read");
+        assert!(note_links(&plain).is_empty());
+    }
+
+    #[test]
+    fn a_source_with_a_greater_than_sign_reads_back_as_written() {
+        let (_dir, vault) = open();
+        let (path, _) = vault
+            .publish(&NewAsset {
+                sources: vec!["a>b".to_string()],
+                ..html_asset("Gt", DOCUMENT)
+            })
+            .expect("publish");
+        let note = vault.read(&path).expect("read");
+        let links = note_links(&note);
+        assert_eq!(links[0].target, "a>b");
+        assert!(note.text.contains("\"[[a\\u003eb]]\""));
     }
 }

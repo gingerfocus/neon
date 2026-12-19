@@ -842,7 +842,8 @@ impl Sidebar {
             cx.new(|_| DragPreview(payload.name.clone()))
         })
         .child(glyph_slot(None))
-        .child(glyph_slot(None))
+        // It opens in a window of its own, so it does not look like a note.
+        .child(glyph_slot(path.is_html().then_some(IconName::Globe)))
         .child(name_text(path.name()))
         .context_menu(menu)
         .into_any_element()
@@ -1645,7 +1646,7 @@ mod tests {
         base::Root,
         test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
     };
-    use neon_vault::{NewAsset, Vault};
+    use neon_vault::{Format, NewAsset, Vault};
     use tempfile::TempDir;
 
     use super::*;
@@ -1674,6 +1675,7 @@ mod tests {
 
     fn publish(dir: &TempDir, title: &str, agent: &str) -> NotePath {
         let asset = NewAsset {
+            format: Format::Markdown,
             title: title.into(),
             body: "Body.\n".into(),
             agent: agent.into(),

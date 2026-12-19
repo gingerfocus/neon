@@ -8,9 +8,9 @@ use std::{
 
 use futures_util::StreamExt as _;
 use gpui_kit::{
-    App, Bounds, Context, Entity, KeyBinding, Menu, MenuItem, OsAction, PathPromptOptions,
-    PromptLevel, Render, SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    AnyWindowHandle, App, Bounds, Context, Entity, KeyBinding, Menu, MenuItem, OsAction,
+    PathPromptOptions, PromptLevel, Render, SharedString, Subscription, Task, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowOptions,
     component::{
         Theme, WindowExt as _,
         input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
@@ -29,6 +29,7 @@ use crate::{
     pane::{Pane, PaneEvent, Save},
     settings::Settings,
     sidebar::{Item, Sidebar, SidebarEvent},
+    viewer::{CloseWindow, Viewer},
     watch::watch,
     welcome::Welcome,
 };
@@ -54,6 +55,10 @@ pub struct Workspace {
     reading: Option<Task<()>>,
     /// Something changed while reading, so what is being read may be old.
     stale: bool,
+    /// The windows showing web pages.
+    viewers: Vec<(AnyWindowHandle, WeakEntity<Viewer>)>,
+    /// The page whose window is on its way, so a double click opens only one.
+    opening: Option<NotePath>,
     /// Show the open note's row once the sidebar knows where it is.
     reveal: bool,
     /// Puts a file or folder in the Trash. Tests replace it.
@@ -89,6 +94,8 @@ impl Workspace {
             forward: Vec::new(),
             reading: None,
             stale: false,
+            viewers: Vec::new(),
+            opening: None,
             reveal: false,
             trash: move_to_trash,
             _watching: None,
@@ -155,6 +162,7 @@ impl Workspace {
             Err(error) => notice(format!("Could not read the vault: {error}"), window, cx),
         }
         self.pane.update(cx, |pane, cx| pane.check_disk(window, cx));
+        self.for_viewers(cx, |viewer, _, cx| viewer.check_disk(cx));
         if std::mem::take(&mut self.reveal) {
             self.select_open_note(cx);
         }
@@ -204,6 +212,10 @@ impl Workspace {
             SidebarEvent::Move { item, to } => self.move_into(item, to, window, cx),
             SidebarEvent::Rename { item, name } => {
                 let to = match item {
+                    // A web page stays one, however its new name is typed.
+                    Item::Note(path) if path.is_html() && !name.ends_with(".html") => {
+                        note_named(&folder_of(path), &format!("{name}.html")).map(Item::Note)
+                    }
                     Item::Note(path) => note_named(&folder_of(path), name).map(Item::Note),
                     Item::Folder(path) => {
                         folder_named(&path.parent().unwrap_or_default(), name).map(Item::Folder)
@@ -254,8 +266,12 @@ impl Workspace {
         shown
     }
 
-    /// Opens a note and remembers the one before it, for Back.
+    /// Opens a note and remembers the one before it, for Back. A web page opens in
+    /// a window of its own instead.
     pub fn visit(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
+        if path.is_html() {
+            return self.open_page(path, window, cx);
+        }
         let before = self.pane.read(cx).path().cloned();
         if self.show(path, window, cx)
             && let Some(before) = before.filter(|before| before != path)
@@ -263,6 +279,71 @@ impl Workspace {
             self.back.push(before);
             self.forward.clear();
         }
+    }
+
+    /// Shows a web page, in the window that already has it if there is one.
+    fn open_page(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
+        let mut found = false;
+        self.for_viewers(cx, |viewer, window, _| {
+            if viewer.path() == path {
+                window.activate_window();
+                found = true;
+            }
+        });
+        if found || self.opening.as_ref() == Some(path) {
+            return;
+        }
+        self.opening = Some(path.clone());
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(900.), px(760.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(360.), px(240.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(path.name().to_owned().into()),
+                ..TitlebarOptions::default()
+            }),
+            ..WindowOptions::default()
+        };
+        let vault = self.library.read(cx).vault().clone();
+        let main = (window.window_handle(), cx.weak_entity());
+        let path = path.clone();
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+            cx.new(|cx| Viewer::new(vault, path, main, window, cx))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = opening.await;
+            this.update_in(cx, |this, window, cx| {
+                this.opening = None;
+                match opened {
+                    Ok((handle, viewer)) => this.viewers.push((handle, viewer.downgrade())),
+                    Err(error) => notice(format!("Could not open a window: {error}"), window, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs `step` in each window that shows a web page, forgetting closed ones.
+    fn for_viewers(
+        &mut self,
+        cx: &mut App,
+        mut step: impl FnMut(&mut Viewer, &mut Window, &mut Context<Viewer>),
+    ) {
+        self.viewers.retain(|(handle, viewer)| {
+            let Some(viewer) = viewer.upgrade() else {
+                return false;
+            };
+            handle
+                .update(cx, |_, window, cx| {
+                    viewer.update(cx, |viewer, cx| step(viewer, window, cx));
+                })
+                .is_ok()
+        });
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
@@ -341,6 +422,11 @@ impl Workspace {
                 .update(cx, |pane, cx| pane.moved((*to).clone(), cx));
             self.reveal = true;
         }
+        self.for_viewers(cx, |viewer, window, _| {
+            if let Some(to) = paths.get(viewer.path()) {
+                viewer.moved((*to).clone(), window);
+            }
+        });
         if !moved.not_relinked.is_empty() {
             let names: Vec<&str> = moved.not_relinked.iter().map(NotePath::name).collect();
             let message = format!(
@@ -387,10 +473,11 @@ impl Workspace {
 
     fn delete(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.pane.read(cx).path().cloned();
-        let deletes_open = open.is_some_and(|open| match item {
-            Item::Note(path) => *path == open,
+        let deletes = |open: &NotePath| match item {
+            Item::Note(path) => path == open,
             Item::Folder(folder) => folder.holds(open.as_str()),
-        });
+        };
+        let deletes_open = open.as_ref().is_some_and(deletes);
         // The Trash should get the text as it is on screen.
         if deletes_open && !self.pane.update(cx, |pane, cx| pane.save(cx)) {
             return notice(
@@ -402,6 +489,11 @@ impl Workspace {
         if let Err(error) = (self.trash)(&self.file(item, cx)) {
             return notice(format!("Could not delete it: {error}"), window, cx);
         }
+        self.for_viewers(cx, |viewer, window, cx| {
+            if deletes(viewer.path()) {
+                viewer.close(window, cx);
+            }
+        });
         if deletes_open {
             window.set_window_title("Neon");
             self.pane.update(cx, |pane, cx| pane.close_note(window, cx));
@@ -475,6 +567,7 @@ impl Workspace {
         if let Err(error) = self.settings.set_vault(library.vault().root()) {
             notice(format!("Could not remember this: {error}"), window, cx);
         }
+        self.for_viewers(cx, |viewer, window, cx| viewer.close(window, cx));
         let settings = self.settings.clone();
         window.defer(cx, |window, cx| {
             show(library, settings, cx);
@@ -492,7 +585,7 @@ impl Workspace {
     }
 
     /// Saves and quits. If the text cannot be saved, asks first.
-    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pane.update(cx, |pane, cx| pane.save(cx)) {
             return cx.quit();
         }
@@ -608,6 +701,7 @@ pub fn run(settings: Settings) -> neon_vault::Result<()> {
                 KeyBinding::new("ctrl-cmd-right", Forward, None),
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-w", Quit, None),
+                KeyBinding::new("cmd-w", CloseWindow, Some("Viewer")),
             ]);
             cx.set_menus(menus(settings.vim()));
             match library {
@@ -743,7 +837,7 @@ mod tests {
     use std::fs;
 
     use gpui_kit::{AnyWindowHandle, TestAppContext, base::Root, test::TestWindowExt as _};
-    use neon_vault::{NewAsset, Vault};
+    use neon_vault::{Format, NewAsset, Vault};
     use tempfile::TempDir;
 
     use super::*;
@@ -831,6 +925,7 @@ mod tests {
     fn what_an_agent_publishes_can_be_opened_and_placed(cx: &mut TestAppContext) {
         let fixture = setup(cx, &[("Projects/Orbits/Plan.md", "plan\n")]);
         let asset = NewAsset {
+            format: Format::Markdown,
             title: "Report".into(),
             body: "Findings.".into(),
             agent: "Claude".into(),
@@ -860,6 +955,54 @@ mod tests {
             assert!(window.try_find("inbox-empty").is_some());
             assert!(window.try_find("note:Projects/Orbits/Report.md").is_some());
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_web_page_gets_one_window_that_follows_its_file(cx: &mut TestAppContext) {
+        let fixture = setup(
+            cx,
+            &[("A.md", "[[Report.html]]"), ("Report.html", "<html>")],
+        );
+        let shown = |cx: &mut TestAppContext| {
+            let mut paths = Vec::new();
+            fixture.run(cx, |workspace, _, cx| {
+                workspace.for_viewers(cx, |viewer, _, _| paths.push(viewer.path().to_string()));
+            });
+            paths
+        };
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.visit(&note("A.md"), window, cx);
+        });
+        fixture.act(cx, |window, cx| window.press("cmd-enter", cx));
+        fixture.act(cx, |window, cx| window.click("note:Report.html", cx));
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.visit(&note("Other.html"), window, cx);
+            workspace.visit(&note("Other.html"), window, cx);
+        });
+        assert_eq!(shown(cx), ["Report.html", "Other.html"]);
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.trash = |_| Ok(());
+            workspace.delete(&Item::Note(note("Other.html")), window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert_eq!(shown(cx), ["Report.html"]);
+        assert_eq!(cx.windows().len(), 2);
+        assert_eq!(fixture.open_note(cx).unwrap(), "A.md");
+
+        // The ending stays, or the page would turn into a note.
+        let item = Item::Note(note("Report.html"));
+        let name = "Results".to_owned();
+        fixture.ask(cx, SidebarEvent::Rename { item, name });
+        assert_eq!(shown(cx), ["Results.html"]);
+        assert_eq!(fixture.read("A.md"), "[[Results.html]]");
+
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.trash = |path| fs::remove_file(path).map_err(|error| error.to_string());
+            workspace.delete(&Item::Note(note("Results.html")), window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui_kit::test]

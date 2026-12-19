@@ -25,6 +25,25 @@ pub(crate) fn split(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
+/// Splits a page's provenance comment from its document. The block runs from a
+/// `<!--` line through the first later `-->` line, so `block` followed by `body`
+/// is the whole page. `None` when the page does not start with such a comment
+/// or nothing closes it.
+pub(crate) fn split_comment(text: &str) -> (Option<&str>, &str) {
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next().filter(|line| is_marker(line, "<!--")) else {
+        return (None, text);
+    };
+    let mut end = first.len();
+    for line in lines {
+        end += line.len();
+        if is_marker(line, "-->") {
+            return (Some(&text[..end]), &text[end..]);
+        }
+    }
+    (None, text)
+}
+
 /// The value of a top-level `key: value`, unquoted.
 pub(crate) fn scalar(block: &str, key: &str) -> Option<String> {
     let rest = block.lines().find_map(|line| after_key(line, key))?;
@@ -67,8 +86,18 @@ pub(crate) fn list(block: &str, key: &str) -> Vec<String> {
 
 /// `value` as a double-quoted YAML scalar on one line.
 pub(crate) fn quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
+    format!("\"{}\"", escape(value))
+}
+
+/// Escaped text with `>` escaped too, so that it can never close a page's
+/// comment. Not for a note: its links are read without unescaping them.
+pub(crate) fn for_comment(escaped: &str) -> String {
+    escaped.replace('>', "\\u003e")
+}
+
+/// `value` escaped for the inside of a double-quoted scalar.
+pub(crate) fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -82,13 +111,24 @@ pub(crate) fn quote(value: &str) -> String {
             c => out.push(c),
         }
     }
-    out.push('"');
     out
+}
+
+/// The unquoted value of text written between the quotes of a scalar, such as
+/// a link inside a page's comment.
+pub(crate) fn unescape(raw: &str) -> String {
+    double_quoted(raw)
 }
 
 /// A `---` line, allowing trailing spaces, tabs and a carriage return.
 fn is_fence(line: &str) -> bool {
-    line.trim_end_matches(['\r', '\n', ' ', '\t']) == "---"
+    is_marker(line, "---")
+}
+
+/// Whether `line` is `marker` alone, allowing trailing spaces, tabs and a
+/// carriage return.
+fn is_marker(line: &str, marker: &str) -> bool {
+    line.trim_end_matches(['\r', '\n', ' ', '\t']) == marker
 }
 
 /// The text after `key:` when `line` is that key at the top level.
@@ -365,5 +405,28 @@ mod tests {
         let quoted = quote("a\nb\u{1}");
         assert_eq!(quoted, "\"a\\nb\\u0001\"");
         assert!(!quoted.contains(['\n', '\r', '\t']));
+    }
+
+    #[test]
+    fn only_a_comment_escapes_a_greater_than_sign() {
+        assert_eq!(quote("x --> y"), "\"x --> y\"");
+        assert_eq!(for_comment(&quote("x --> y")), "\"x --\\u003e y\"");
+        assert_eq!(unescape(&for_comment(&escape("a>b"))), "a>b");
+    }
+
+    #[test]
+    fn split_comment_takes_the_block_through_its_closing_line() {
+        let text = "<!--\nneon: asset\n-->\n<!DOCTYPE html>\n";
+        let (block, body) = split_comment(text);
+        assert_eq!(block, Some("<!--\nneon: asset\n-->\n"));
+        assert_eq!(body, "<!DOCTYPE html>\n");
+    }
+
+    #[test]
+    fn split_comment_needs_exact_marker_lines() {
+        assert_eq!(split_comment("<!-- one line -->\nx").0, None);
+        assert_eq!(split_comment(" <!--\na\n-->\n").0, None);
+        assert_eq!(split_comment("<!--\nunclosed\n").0, None);
+        assert!(split_comment("<!--  \na\n--> \n").0.is_some());
     }
 }

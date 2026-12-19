@@ -1,6 +1,6 @@
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
-use crate::{Error, Link, Note, NotePath, Result, Vault, links};
+use crate::{Error, Link, Note, NotePath, Result, Vault, html, inbox::note_links};
 
 /// Every note's text and links, read at one moment.
 pub struct Index {
@@ -89,7 +89,7 @@ impl Index {
         };
         let mut incoming: HashMap<NotePath, Vec<Backlink>> = HashMap::new();
         for note in &index.notes {
-            for found in placed_links(&note.text) {
+            for found in placed_links(note) {
                 if found.link.target.is_empty() {
                     continue;
                 }
@@ -140,7 +140,7 @@ impl Index {
         let Some(note) = self.get(path) else {
             return Vec::new();
         };
-        placed_links(&note.text)
+        placed_links(note)
             .into_iter()
             .map(|found| {
                 let resolution = if found.link.target.is_empty() {
@@ -176,12 +176,13 @@ impl Index {
         let mut hits = Vec::new();
         for note in &self.notes {
             let name = fold(note.path.name()).0;
+            let text = searchable(note);
             let mut seen: Vec<bool> = words.iter().map(|word| name.contains(word)).collect();
             let name_holds_all = seen.iter().all(|&s| s);
 
             // The first line with a word, and where its earliest word starts.
             let mut first = None;
-            for (number, line) in note.text.lines().enumerate() {
+            for (number, line) in text.lines().enumerate() {
                 let (lower, origin) = fold(line);
                 let mut earliest: Option<(usize, usize)> = None;
                 for (word, done) in words.iter().zip(&mut seen) {
@@ -298,8 +299,9 @@ struct Placed<'a> {
     link: Link,
 }
 
-fn placed_links(text: &str) -> Vec<Placed<'_>> {
-    let mut found = links(text).into_iter().peekable();
+fn placed_links(note: &Note) -> Vec<Placed<'_>> {
+    let text = note.text.as_str();
+    let mut found = note_links(note).into_iter().peekable();
     let mut placed = Vec::new();
     let mut start = 0;
     for (number, line) in text.split('\n').enumerate() {
@@ -319,6 +321,16 @@ fn placed_links(text: &str) -> Vec<Placed<'_>> {
         start = end + 1;
     }
     placed
+}
+
+/// The text search looks at: a page's readable text, so markup and script are not
+/// matched. Its line numbers are still those of the file.
+fn searchable(note: &Note) -> Cow<'_, str> {
+    if note.path.is_html() {
+        Cow::Owned(html::readable(&note.text))
+    } else {
+        Cow::Borrowed(&note.text)
+    }
 }
 
 fn without_md(path: &NotePath) -> &str {
@@ -781,5 +793,49 @@ mod tests {
         let context = index.search("needle", 10)[0].context.clone();
         assert!(context.chars().count() <= LIMIT);
         assert!(context.contains("Needle"));
+    }
+
+    #[test]
+    fn search_reads_a_page_as_the_text_a_reader_sees() {
+        let index = index(&[(
+            "Inbox/p.html",
+            "<!--\nneon: asset\nagent: \"Zed\"\n-->\n<!DOCTYPE html>\n<h1 class=\"sun\">Orbit</h1>\n<script>var moon = 1;</script>\n<p>the sun</p>",
+        )]);
+        assert!(index.search("moon", 10).is_empty());
+        assert!(index.search("zed", 10).is_empty());
+        assert!(index.search("class", 10).is_empty());
+        let hit = &index.search("sun", 10)[0];
+        assert_eq!(hit.line, Some(8));
+        assert_eq!(hit.context, "the sun");
+        let hit = &index.search("orbit", 10)[0];
+        assert_eq!(hit.line, Some(6));
+        assert_eq!(hit.context, "Orbit");
+    }
+
+    #[test]
+    fn a_page_is_linked_to_by_its_name_and_links_only_from_its_sources() {
+        let index = index(&[
+            ("t.md", ""),
+            ("Rep.html", "<!DOCTYPE html>\n"),
+            ("a.md", "[[Rep.html]]"),
+            (
+                "Inbox/p.html",
+                "<!--\nneon: asset\nagent: a\nsources:\n  - \"[[t]]\"\n-->\n<!DOCTYPE html>\n<script>[[Rep.html]]</script>",
+            ),
+        ]);
+        let backlinks = index.backlinks(&path("Rep.html"));
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].from, path("a.md"));
+        let from_page = index.backlinks(&path("t.md"));
+        assert_eq!(
+            (from_page[0].from.as_str(), from_page[0].line),
+            ("Inbox/p.html", 5)
+        );
+        assert!(
+            index
+                .backlinks(&path("Rep.html"))
+                .iter()
+                .all(|b| b.from != path("Inbox/p.html"))
+        );
     }
 }

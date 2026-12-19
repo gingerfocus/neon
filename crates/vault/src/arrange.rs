@@ -8,7 +8,9 @@ use std::{
 };
 
 use crate::{
-    Error, FolderPath, INBOX, Index, Link, Names, Note, NotePath, Resolution, Result, Vault, links,
+    Error, FolderPath, INBOX, Index, Link, Names, Note, NotePath, Resolution, Result, Vault,
+    front_matter,
+    inbox::note_links,
     vault::{io_at, same_file, sync_parent},
 };
 
@@ -196,7 +198,7 @@ fn link_edits(
 ) -> (Vec<(Range<usize>, String)>, bool) {
     let mut edits = Vec::new();
     let mut complete = true;
-    for link in links(&note.text) {
+    for link in note_links(note) {
         if link.target.is_empty() {
             continue;
         }
@@ -208,7 +210,7 @@ fn link_edits(
             continue;
         }
         match spelling(after, &wanted) {
-            Some(text) => edits.push((target_span(&note.text, &link), text)),
+            Some(text) => edits.push((target_span(&note.text, &link), in_text(note, text))),
             None => complete = false,
         }
     }
@@ -227,6 +229,16 @@ fn spelling(names: &Names, path: &NotePath) -> Option<String> {
                 && matches!(names.resolve(text), Resolution::Found(ref found) if found == path)
         })
         .map(str::to_owned)
+}
+
+/// `text` as it must be written in the note: a page's comment is a quoted
+/// scalar, so its characters are escaped the way front matter escapes them.
+fn in_text(note: &Note, text: String) -> String {
+    if note.path.is_html() {
+        front_matter::for_comment(&front_matter::escape(&text))
+    } else {
+        text
+    }
 }
 
 /// The bytes of a link's target, without the spaces around it. It is found by
@@ -611,5 +623,57 @@ mod tests {
         let moved = vault.move_note(&np("A.md"), &np("A.md")).expect("move");
         assert_eq!(moved, Moved::default());
         assert_eq!(names(&vault), ["A.md"]);
+    }
+
+    #[test]
+    fn moving_a_source_rewrites_it_inside_a_page_comment_and_keeps_the_escape() {
+        let (_dir, vault) = open();
+        put(&vault, "x.md", "# X");
+        let (path, _) = vault
+            .publish(&crate::NewAsset {
+                format: crate::Format::Html,
+                title: "Rep".into(),
+                body: "<!DOCTYPE html>\n<p>x</p>\n".into(),
+                agent: "Claude".into(),
+                sources: vec!["x".into()],
+            })
+            .expect("publish");
+        let moved = vault.move_note(&np("x.md"), &np("a>b.md")).expect("move");
+        assert_eq!(moved.relinked, vec![path.clone()]);
+        assert!(moved.not_relinked.is_empty());
+        let body = self::text(&vault, path.as_str());
+        assert!(body.contains("  - \"[[a\\u003eb]]\"\n-->\n"), "{body}");
+        assert!(body.ends_with("<p>x</p>\n"));
+    }
+
+    #[test]
+    fn a_link_to_a_page_by_name_survives_moving_the_page() {
+        let (_dir, vault) = open();
+        put(&vault, "Notes.md", "See [[Rep.html]]");
+        put(&vault, "Work/Rep.html", "<!DOCTYPE html>\n");
+        let moved = vault
+            .move_note(&np("Work/Rep.html"), &np("Other/Rep.html"))
+            .expect("move");
+        assert!(moved.relinked.is_empty() && moved.not_relinked.is_empty());
+        assert_eq!(text(&vault, "Notes.md"), "See [[Rep.html]]");
+
+        let moved = vault
+            .move_note(&np("Other/Rep.html"), &np("Other/Ren.html"))
+            .expect("rename");
+        assert_eq!(moved.relinked, [np("Notes.md")]);
+        assert_eq!(text(&vault, "Notes.md"), "See [[Ren.html]]");
+    }
+
+    #[test]
+    fn a_page_keeps_its_links_when_its_folder_moves() {
+        let (_dir, vault) = open();
+        put(&vault, "Notes.md", "See [[Rep.html]]");
+        put(&vault, "Work/Rep.html", "<!DOCTYPE html>\n");
+        let moved = vault
+            .move_folder(&fp("Work"), &fp("Done"))
+            .expect("move folder");
+        assert!(moved.relinked.is_empty() && moved.not_relinked.is_empty());
+        assert_eq!(text(&vault, "Notes.md"), "See [[Rep.html]]");
+        assert!(vault.read(&np("Done/Rep.html")).is_ok());
     }
 }
