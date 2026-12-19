@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use futures_util::StreamExt as _;
@@ -35,11 +35,26 @@ use crate::{
     watch::watch,
     welcome::Welcome,
 };
+use crate::{
+    release,
+    release_bar::{self, UpdateBar},
+};
 
 gpui_kit::actions!(
     neon,
     [
-        NewNote, OpenVault, SwitchSide, ToggleVim, Back, Forward, Hide, HideOthers, Minimize, Quit
+        NewNote,
+        OpenVault,
+        SwitchSide,
+        ToggleVim,
+        CheckForUpdates,
+        ToggleUpdates,
+        Back,
+        Forward,
+        Hide,
+        HideOthers,
+        Minimize,
+        Quit
     ]
 );
 
@@ -67,6 +82,8 @@ pub struct Workspace {
     reveal: bool,
     /// Puts a file or folder in the Trash. Tests replace it.
     trash: fn(&Path) -> Result<(), String>,
+    /// Offers a newer Neon.
+    update: Entity<UpdateBar>,
     _watching: Option<(RecommendedWatcher, Task<()>)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -85,6 +102,7 @@ impl Workspace {
             pane.set_vim(settings.vim(), cx);
             pane
         });
+        let update = cx.new(|_| UpdateBar::new(release::running_app()));
         let publications = cx.new(|cx| Publications::new(library.read(cx).vault().clone()));
         let subscriptions = vec![
             cx.subscribe_in(
@@ -98,6 +116,7 @@ impl Workspace {
             ),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.subscribe_in(&pane, window, Self::on_pane),
+            cx.subscribe_in(&update, window, Self::on_update),
         ];
         Self {
             library,
@@ -114,6 +133,7 @@ impl Workspace {
             opening: None,
             reveal: false,
             trash: move_to_trash,
+            update,
             _watching: None,
             _subscriptions: subscriptions,
         }
@@ -140,6 +160,55 @@ impl Workspace {
             }
         });
         self._watching = Some((watcher, task));
+    }
+
+    /// Looks for a newer Neon if it is time to, and if Neon could install it.
+    fn look_for_update(&self, cx: &mut Context<Self>) {
+        if self.settings.updates()
+            && self.settings.check_is_due(SystemTime::now())
+            && self.update.read(cx).can_install()
+        {
+            self.update.update(cx, |bar, cx| bar.check(false, cx));
+        }
+    }
+
+    fn check_for_updates(&mut self, _: &CheckForUpdates, _: &mut Window, cx: &mut Context<Self>) {
+        self.update.update(cx, |bar, cx| bar.check(true, cx));
+    }
+
+    fn on_update(
+        &mut self,
+        _: &Entity<UpdateBar>,
+        event: &release_bar::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            release_bar::Action::Newest => {
+                // If this is not remembered, Neon only looks again sooner.
+                let _ = self.settings.set_newest(SystemTime::now());
+            }
+            release_bar::Action::Restart(app) => {
+                if self.pane.update(cx, |pane, cx| pane.save(cx)) {
+                    cx.set_restart_path(app.clone());
+                    cx.restart();
+                } else {
+                    notice(
+                        "Save or discard this note's edits, then restart.".into(),
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn toggle_updates(&mut self, _: &ToggleUpdates, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.settings.updates();
+        if let Err(error) = self.settings.set_updates(on) {
+            notice(format!("Could not remember this: {error}"), window, cx);
+        }
+        cx.set_menus(menus(&self.settings));
     }
 
     /// Reads the vault again and shows what changed.
@@ -625,7 +694,7 @@ impl Workspace {
         if let Err(error) = self.settings.set_vim(on) {
             notice(format!("Could not remember this: {error}"), window, cx);
         }
-        cx.set_menus(menus(on));
+        cx.set_menus(menus(&self.settings));
     }
 
     /// Saves and quits. If the text cannot be saved, asks first.
@@ -661,9 +730,14 @@ impl Render for Workspace {
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(cx.listener(Self::switch_side))
             .on_action(cx.listener(Self::toggle_vim))
+            .on_action(cx.listener(Self::check_for_updates))
+            .on_action(cx.listener(Self::toggle_updates))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
+            .flex()
+            .flex_col()
+            .child(self.update.clone())
             .child(
                 h_resizable("columns")
                     .child(
@@ -763,7 +837,7 @@ pub fn run(settings: Settings) -> neon_vault::Result<()> {
                 KeyBinding::new("cmd-w", Quit, None),
                 KeyBinding::new("cmd-w", CloseWindow, Some("Viewer")),
             ]);
-            cx.set_menus(menus(settings.vim()));
+            cx.set_menus(menus(&settings));
             match library {
                 Some(library) => show(library, settings, cx),
                 None => ask_for_vault(settings, cx),
@@ -836,7 +910,12 @@ fn open(
         // Its thread reports at any time, which the test scheduler refuses.
         if !cfg!(test) {
             workspace.start_watching(window, cx);
+            workspace.look_for_update(cx);
         }
+        // Without the keyboard somewhere in the window, no menu item would reach it.
+        workspace
+            .sidebar
+            .update(cx, |sidebar, cx| sidebar.take_keyboard(window, cx));
         workspace
     });
     let closing = workspace.downgrade();
@@ -859,9 +938,12 @@ fn open(
     workspace
 }
 
-fn menus(vim: bool) -> Vec<Menu> {
+fn menus(settings: &Settings) -> Vec<Menu> {
     vec![
         Menu::new("Neon").items([
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::action("Check Every Day", ToggleUpdates).checked(settings.updates()),
+            MenuItem::separator(),
             MenuItem::action("Hide Neon", Hide),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::separator(),
@@ -882,7 +964,7 @@ fn menus(vim: bool) -> Vec<Menu> {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("View").items([MenuItem::action("Vim Keys", ToggleVim).checked(vim)]),
+        Menu::new("View").items([MenuItem::action("Vim Keys", ToggleVim).checked(settings.vim())]),
         Menu::new("Go").items([
             MenuItem::action("Files or Text", SwitchSide),
             MenuItem::action("Back", Back),
@@ -896,6 +978,7 @@ fn menus(vim: bool) -> Vec<Menu> {
 mod tests {
     use std::fs;
 
+    use futures_util::FutureExt as _;
     use gpui_kit::{AnyWindowHandle, TestAppContext, base::Root, test::TestWindowExt as _};
     use neon_vault::{Format, NewAsset, Vault};
     use tempfile::TempDir;
@@ -1337,5 +1420,136 @@ mod tests {
             assert!(named(bad).is_none(), "{bad:?}");
             assert!(folder_named(&root, bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_menus_work_as_soon_as_a_vault_is_open(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let mut made = None;
+        let window = cx.add_window(|window, cx| {
+            let workspace = open(library, Settings::default(), window, cx);
+            made = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let fixture = Fixture {
+            dir,
+            window: window.into(),
+            workspace: made.unwrap(),
+        };
+        fixture.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(NewNote), cx);
+        });
+        fixture.act(cx, |window, cx| {
+            window.input("First", cx);
+            window.press("enter", cx);
+        });
+        assert_eq!(fixture.open_note(cx).as_deref(), Some("First.md"));
+    }
+
+    fn newer() -> Option<release::Release> {
+        Some(release::Release {
+            version: release::Version([9, 0, 0]),
+            page: String::new(),
+            image: Some(release::Image {
+                url: String::new(),
+                sha256: String::new(),
+            }),
+        })
+    }
+
+    fn updating(cx: &mut TestAppContext, app: Option<&str>, steps: release_bar::Steps) -> Fixture {
+        let fixture = setup(cx, &[("A.md", "text")]);
+        let app = app.map(PathBuf::from);
+        fixture.run(cx, |workspace, _, cx| {
+            workspace
+                .update
+                .update(cx, |bar, _| bar.replace(app, steps));
+        });
+        fixture.act(cx, |window, cx| window.click("note:A.md", cx));
+        fixture
+    }
+
+    #[gpui_kit::test]
+    fn an_update_is_installed_after_a_click_and_restarts_with_the_text_saved(
+        cx: &mut TestAppContext,
+    ) {
+        let steps = release_bar::Steps {
+            check: || Ok(newer()),
+            install: |_, app| {
+                (app == Path::new("/Neon.app"))
+                    .then_some(())
+                    .ok_or("".into())
+            },
+        };
+        let fixture = updating(cx, Some("/Neon.app"), steps);
+        let restarted = cx.expect_restart();
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.visit(&note("A.md"), window, cx);
+            workspace.look_for_update(cx);
+        });
+        fixture.act(cx, |window, cx| window.input("More ", cx));
+        fixture.act(cx, |window, cx| {
+            assert!(window.try_find("restart").is_none());
+            window.click("install-update", cx);
+        });
+        assert_eq!(fixture.read("A.md"), "More text");
+        let path = restarted.now_or_never().unwrap().unwrap().0;
+        assert_eq!(path, Some(PathBuf::from("/Neon.app")));
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_update_says_why_and_can_be_tried_again(cx: &mut TestAppContext) {
+        let steps = release_bar::Steps {
+            check: || Ok(newer()),
+            install: |_, _| Err("No room".into()),
+        };
+        let fixture = updating(cx, Some("/Neon.app"), steps);
+        fixture.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(CheckForUpdates), cx);
+        });
+        fixture.act(cx, |window, cx| window.click("install-update", cx));
+        fixture.act(cx, |window, cx| window.click("install-update", cx));
+        fixture.act(cx, |window, cx| window.click("hide-update", cx));
+        fixture.act(cx, |window, _| {
+            assert!(window.try_find("install-update").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn without_an_app_to_replace_neon_only_looks_when_asked(cx: &mut TestAppContext) {
+        let steps = release_bar::Steps {
+            check: || Ok(newer()),
+            install: |_, _| unreachable!(),
+        };
+        let fixture = updating(cx, None, steps);
+        fixture.run(cx, |workspace, _, cx| workspace.look_for_update(cx));
+        fixture.act(cx, |window, cx| {
+            assert!(window.try_find("release-page").is_none());
+            window.dispatch_action(Box::new(CheckForUpdates), cx);
+        });
+        fixture.act(cx, |window, _| {
+            assert!(window.try_find("release-page").is_some());
+            assert!(window.try_find("install-update").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn being_the_newest_is_remembered_and_a_quiet_failure_is_not_shown(cx: &mut TestAppContext) {
+        let quiet = |check| release_bar::Steps {
+            check,
+            install: |_, _| unreachable!(),
+        };
+        let fixture = updating(cx, Some("/Neon.app"), quiet(|| Err("Offline".into())));
+        fixture.run(cx, |workspace, _, cx| workspace.look_for_update(cx));
+        fixture.act(cx, |window, _| {
+            assert!(window.try_find("hide-update").is_none());
+        });
+        let fixture = updating(cx, Some("/Neon.app"), quiet(|| Ok(None)));
+        fixture.run(cx, |workspace, _, cx| workspace.look_for_update(cx));
+        fixture.run(cx, |workspace, _, _| {
+            assert!(!workspace.settings.check_is_due(SystemTime::now()));
+        });
     }
 }

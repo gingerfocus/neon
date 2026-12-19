@@ -12,6 +12,7 @@ use gpui_kit::{
     px, size,
     test::TestWindowExt as _,
 };
+use neon::release_bar::{Steps, UpdateBar};
 use neon::{
     library::Library, publish::PublishBar, settings::Settings, web::Page, welcome::Welcome,
     workspace::Workspace,
@@ -101,6 +102,7 @@ fn main() {
         );
     }
     welcome(&mut cx, &folder.join("welcome.png"));
+    update(&mut cx, &folder.join("update.png"));
     let vault = Vault::open(dir.path()).unwrap();
     for (name, signing_in, published) in [
         ("publish", false, None),
@@ -303,4 +305,39 @@ fn fill(root: &Path) -> NotePath {
         REPORT,
         &["Two bodies", "Launch window"],
     )
+}
+
+/// The strip that offers a newer Neon. It never asks GitHub.
+fn update(cx: &mut HeadlessAppContext, to: &Path) {
+    let steps = Steps {
+        check: || {
+            Ok(Some(neon::release::Release {
+                version: neon::release::Version([9, 0, 0]),
+                page: String::new(),
+                image: Some(neon::release::Image {
+                    url: String::new(),
+                    sha256: String::new(),
+                }),
+            }))
+        },
+        install: |_, _| Err("This is only a picture.".into()),
+    };
+    let handle = cx
+        .open_window(size(px(900.), px(60.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut bar = UpdateBar::with(Some("/Neon.app".into()), steps);
+                bar.check(true, cx);
+                bar
+            });
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.capture_screenshot(handle.into())
+        .unwrap()
+        .save(to)
+        .unwrap();
+    println!("wrote {}", to.display());
 }

@@ -5,6 +5,8 @@ pub mod library;
 pub mod pane;
 mod publications;
 pub mod publish;
+pub mod release;
+pub mod release_bar;
 pub mod settings;
 pub mod sidebar;
 mod viewer;

@@ -5546,8 +5546,10 @@ dependencies = [
  "neon-vault",
  "notify",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "trash",
+ "ureq",
  "wry",
 ]
 
