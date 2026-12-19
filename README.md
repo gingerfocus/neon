@@ -29,11 +29,31 @@ Rust; the old editor is kept at the `v0.1.2` tag.
 An agent's document is a normal note. Its front matter says who made it, when, and
 which notes it was based on.
 
+## Connect an agent
+
+```sh
+cargo install --path crates/mcp
+claude mcp add neon -- neon-mcp --vault ~/Neon
+```
+
+Any MCP client that starts a local server over stdio works the same way. Without
+`--vault`, the folder is `$NEON_VAULT`, or `~/Neon`.
+
+| Tool | What it does |
+|---|---|
+| `search` | Finds notes containing every word |
+| `read` | Returns a note and its revision |
+| `links` | Shows links out, links in, and links that lead nowhere |
+| `list` | Shows the inbox, projects and folders |
+| `publish` | Puts a new document in the inbox |
+| `update` | Replaces the body of a document an agent published |
+
 ## Layout
 
 | Crate | What it is |
 |---|---|
 | `crates/vault` | Notes on disk, wikilinks, backlinks, search, the inbox and projects |
+| `crates/mcp` | `neon-mcp`, the MCP server |
 
 ## Development
 
