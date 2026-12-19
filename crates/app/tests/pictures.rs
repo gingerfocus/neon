@@ -14,8 +14,8 @@ use gpui_kit::{
 };
 use neon::release_bar::{Steps, UpdateBar};
 use neon::{
-    library::Library, publish::PublishBar, settings::Settings, web::Page, welcome::Welcome,
-    workspace::Workspace,
+    library::Library, publish::PublishBar, settings::Settings, skills::SkillsPage, web::Page,
+    welcome::Welcome, workspace::Workspace,
 };
 use neon_kamio::Client;
 use neon_vault::{Address, Format, NewAsset, NotePath, Revision, Vault};
@@ -121,6 +121,7 @@ fn main() {
         let to = folder.join(format!("{name}.png"));
         publish_bar(&mut cx, &vault, &report, signing_in, &to);
     }
+    skills(&mut cx, dir.path(), folder);
     let empty = dir.path().join("Empty");
     picture(&mut cx, &empty, &folder.join("empty.png"), None, None, None);
 }
@@ -161,6 +162,53 @@ fn publish_bar(
         .save(to)
         .unwrap();
     println!("wrote {}", to.display());
+}
+
+/// The page for agents' skills: before a folder is chosen, and with some in it.
+fn skills(cx: &mut HeadlessAppContext, dir: &Path, folder: &Path) {
+    let (home, from) = (dir.join("home"), dir.join("home/Notes/Skills"));
+    for agent in [".claude", ".codex", ".gemini"] {
+        std::fs::create_dir_all(home.join(agent)).unwrap();
+    }
+    for (name, about, more) in [
+        (
+            "literature-search",
+            "Use this to find papers on a question, read them and write a map of what they agree on.",
+            "",
+        ),
+        (
+            "release-notes",
+            "Use this when the person asks for release notes.",
+            "disable-model-invocation: true\n",
+        ),
+        ("style-check", "Use this before you publish a document.", ""),
+    ] {
+        std::fs::create_dir_all(from.join(name)).unwrap();
+        let text = format!("---\nname: {name}\ndescription: {about}\n{more}---\n");
+        std::fs::write(from.join(name).join("SKILL.md"), text).unwrap();
+    }
+    let made = neon::skill_links::Skills::open(&from, &home).unwrap();
+    made.link("literature-search").unwrap();
+    made.link("release-notes").unwrap();
+    for (chosen, name) in [(None, "skills-first.png"), (Some(from), "skills.png")] {
+        let home = home.clone();
+        let handle = cx
+            .open_window(size(px(850.), px(420.)), |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut page = SkillsPage::new(chosen, Some(home.clone()), &home.join("Notes"));
+                    page.refresh(cx);
+                    page
+                });
+                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+            })
+            .unwrap();
+        let to = folder.join(name);
+        cx.capture_screenshot(handle.into())
+            .unwrap()
+            .save(&to)
+            .unwrap();
+        println!("wrote {}", to.display());
+    }
 }
 
 /// The question at a first start.

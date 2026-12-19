@@ -89,6 +89,16 @@ impl Settings {
         self.set("vault", Value::String(folder.to_owned()))
     }
 
+    /// The folder that holds the agents' skills, whether or not it is there now.
+    pub fn skills(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(self.values.get("skills")?.as_str()?))
+    }
+
+    pub fn set_skills(&mut self, folder: &Path) -> io::Result<()> {
+        let folder = folder.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
+        self.set("skills", Value::String(folder.to_owned()))
+    }
+
     fn set(&mut self, key: &str, value: Value) -> io::Result<()> {
         self.values.insert(key.to_owned(), value);
         let Some(file) = &self.file else {
