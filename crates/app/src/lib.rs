@@ -2,6 +2,7 @@
 
 mod document;
 pub mod library;
+pub mod look;
 pub mod pane;
 mod publications;
 pub mod publish;

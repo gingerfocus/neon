@@ -55,10 +55,10 @@ fn main() {
 
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(neon::look::Assets),
         gpui_kit::platform::current_headless_renderer,
     );
-    cx.update(gpui_kit::init);
+    cx.update(neon::look::init);
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Research");

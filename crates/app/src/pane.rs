@@ -88,6 +88,8 @@ enum Banner {
 pub struct Pane {
     library: Entity<Library>,
     editor: Entity<EditorState>,
+    /// The front matter, drawn quietly.
+    front: TextDecorationCollection,
     /// The link underlines, updated after edits and after the library changes.
     links: TextDecorationCollection,
     /// Vim's block cursor.
@@ -117,9 +119,12 @@ impl Pane {
         let pane = cx.weak_entity();
         let current = Rc::new(RefCell::new(None));
         let editor = cx.new(|cx| new_editor(&library, &pane, &current, window, cx));
-        let (links, block) = editor.update(cx, |state, cx| {
+        let (front, links, block) = editor.update(cx, |state, cx| {
             let links = state.create_decorations_collection(Vec::new(), cx);
-            (links, state.create_decorations_collection(Vec::new(), cx))
+            let block = state.create_decorations_collection(Vec::new(), cx);
+            // Last, so that the links in it keep their colour and the cursor shows.
+            let front = state.create_decorations_collection(Vec::new(), cx);
+            (front, links, block)
         });
         let (this, here) = (cx.weak_entity(), window.window_handle());
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
@@ -143,6 +148,7 @@ impl Pane {
         Self {
             library,
             editor,
+            front,
             links,
             block,
             drawn_block: None,
@@ -477,13 +483,21 @@ impl Pane {
         };
         let (link, muted) = {
             let theme = cx.theme();
-            (theme.blue, theme.muted_foreground)
+            (theme.link, theme.muted_foreground)
         };
         let decorations = spans
             .into_iter()
             .map(|span| TextDecoration::new(span.range, link_style(span.resolves, link, muted)))
             .collect();
         self.links.set(decorations, cx);
+        let front = neon_vault::front_matter(&text).map(|front| {
+            let quiet = HighlightStyle {
+                color: Some(muted),
+                ..HighlightStyle::default()
+            };
+            TextDecoration::new(0..front.len(), quiet)
+        });
+        self.front.set(front.into_iter().collect(), cx);
     }
 
     /// Replaces the text without making it an edit. The cursor keeps its offset,
@@ -900,7 +914,7 @@ impl Pane {
         let muted = cx.theme().muted_foreground;
         let (name, folder) = self
             .path()
-            .map(|path| (path.name().to_owned(), path.folder().to_owned()))
+            .map(|path| (path.name().to_owned(), path.folder().replace('/', " › ")))
             .unwrap_or_default();
         let state = if self.edited { "Edited" } else { "" };
         let typeset = self.path().is_some_and(|path| path.kind() == Kind::Typst);
@@ -912,8 +926,17 @@ impl Pane {
             .gap_2()
             .px(px(24.))
             .text_size(px(13.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-            .child(div().text_color(muted).child(folder))
+            .when(!folder.is_empty(), |row| {
+                row.child(div().min_w_0().truncate().text_color(muted).child(folder))
+                    .child(div().flex_none().text_color(muted).child("›"))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name),
+            )
             .child(div().ml_auto().text_color(muted).child(state))
             .children(typeset.then(|| {
                 pane_button(&cx.entity(), "preview", "Preview", |pane, _, cx| {
@@ -949,11 +972,13 @@ impl Pane {
 
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let command = mcp_command(std::env::current_exe().ok().as_deref());
-        let (muted, foreground, mono) = {
+        let (muted, foreground, behind, border, mono) = {
             let theme = cx.theme();
             (
                 theme.muted_foreground,
                 theme.foreground,
+                theme.muted,
+                theme.border,
                 theme.mono_font_family.clone(),
             )
         };
@@ -968,22 +993,35 @@ impl Pane {
             .text_color(muted)
             .child(
                 div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(foreground)
+                    .child("No note is open"),
+            )
+            .child(
+                div()
                     .text_size(px(13.))
                     .child("Select a note, or press ⌘N to write one."),
             )
             .child(
                 div()
-                    .mt_6()
+                    .mt_8()
                     .text_size(px(12.))
-                    .child("To let an agent use your vault:"),
+                    .child("To let an agent use your vault, run this in a terminal:"),
             )
             .child(
                 div()
-                    .max_w_full()
-                    .px(px(24.))
+                    .max_w(relative(0.9))
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .py(px(6.))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(behind)
                     .child(
                         div()
                             .min_w_0()

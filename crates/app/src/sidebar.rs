@@ -635,12 +635,22 @@ impl Sidebar {
         files: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (muted, drop) = (cx.theme().muted_foreground, cx.theme().drop_target);
-        let label = div()
-            .flex()
-            .gap_1()
-            .child(title)
-            .when_some(count, |row, n| row.child(n.to_string()));
+        let theme = cx.theme();
+        let (muted, drop) = (theme.muted_foreground, theme.drop_target);
+        let (pill, pill_text) = (theme.sidebar_accent, theme.sidebar_accent_foreground);
+        let label = div().flex().child(title).items_center().gap_2().when_some(
+            count.filter(|&count| count > 0),
+            |row, count| {
+                row.child(
+                    div()
+                        .px(px(6.))
+                        .rounded_full()
+                        .bg(pill)
+                        .text_color(pill_text)
+                        .child(count.to_string()),
+                )
+            },
+        );
         let buttons = div()
             .flex()
             .gap_1()
@@ -648,8 +658,9 @@ impl Sidebar {
                 Button::new("new-note")
                     .ghost()
                     .xsmall()
-                    .label("New note")
-                    .font_weight(FontWeight::NORMAL)
+                    .icon(gpui_kit::assets::IconName::FilePlus)
+                    .tooltip("New note (⌘N)")
+                    .accessibility_label("New note")
                     .text_color(muted)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.ask_note_name(window, cx);
@@ -659,8 +670,9 @@ impl Sidebar {
                 Button::new("new-folder")
                     .ghost()
                     .xsmall()
-                    .label("New folder")
-                    .font_weight(FontWeight::NORMAL)
+                    .icon(gpui_kit::assets::IconName::FolderPlus)
+                    .tooltip("New folder")
+                    .accessibility_label("New folder")
                     .text_color(muted)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let folder = this.target_folder(cx);
