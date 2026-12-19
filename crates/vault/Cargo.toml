@@ -1,0 +1,17 @@
+[package]
+name = "neon-vault"
+description = "A folder of Markdown notes with Obsidian-style links"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true
