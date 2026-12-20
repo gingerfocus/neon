@@ -1351,12 +1351,16 @@ impl Workspace {
         if let Err(error) = (self.trash)(&self.file(item, cx)) {
             return notice(format!("Could not delete it: {error}"), window, cx);
         }
-        // The private copies on Kamio go too. Otherwise a failure only matters if a new
-        // page takes the same path, so it is not shown.
-        if let Ok(copies) = self.library.read(cx).vault().pages_deleted(deletes)
-            && !copies.is_empty()
-        {
+        // The private copies on Kamio go too.
+        let (copies, kept) = self.library.read(cx).vault().pages_deleted(deletes);
+        if !copies.is_empty() {
             self.delete_copies(copies, window, cx);
+        }
+        if let Err(error) = kept {
+            let message = format!(
+                "Moved to the Trash, but Neon could not update its records of publications and private copies: {error}"
+            );
+            notice(message, window, cx);
         }
         self.for_viewers(cx, |viewer, window, cx| {
             if deletes(viewer.path()) {

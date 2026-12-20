@@ -79,21 +79,30 @@ impl Vault {
 
     /// Keeps the addresses and private copies of deleted pages apart from any new page
     /// at their paths. Returns the private copies of those pages, for the caller to
-    /// delete from Kamio: they stay remembered until [`Vault::drop_private`].
-    pub fn pages_deleted(&self, deleted: impl Fn(&NotePath) -> bool) -> Result<Vec<PrivateCopy>> {
-        let _lock = self.lock()?;
-        let copies = self.private_records().map(|records| {
-            records
-                .into_iter()
-                .filter(|record| record.page.as_ref().is_some_and(&deleted))
-                .map(|record| record.copy)
-                .collect()
+    /// delete from Kamio: they stay remembered until [`Vault::drop_private`]. They are
+    /// returned also when the public addresses could not be changed, with that error.
+    pub fn pages_deleted(
+        &self,
+        deleted: impl Fn(&NotePath) -> bool,
+    ) -> (Vec<PrivateCopy>, Result<()>) {
+        let _lock = match self.lock() {
+            Ok(lock) => lock,
+            Err(error) => return (Vec::new(), Err(error)),
+        };
+        let mut copies = Vec::new();
+        let private = self.change_private_locked(|records| {
+            for record in records {
+                if record.page.take_if(|page| deleted(page)).is_some() {
+                    copies.push(record.copy.clone());
+                }
+            }
         });
-        let followed = self.follow_locked(|page| {
-            page.take_if(|page| deleted(page));
+        let public = self.change_records_locked(|records| {
+            for record in records {
+                record.page.take_if(|page| deleted(page));
+            }
         });
-        let copies = copies?;
-        followed.map(|()| copies)
+        (copies, private.and(public))
     }
 
     /// Follows pages that moved, old path then new. The caller must hold the lock.
@@ -282,7 +291,7 @@ mod tests {
         let vault = Vault::open(dir.path()).unwrap();
         let (page, other) = (np("A.html"), np("B.html"));
         vault.keep_address(&page, address("one")).unwrap();
-        vault.pages_deleted(|path| *path == page).unwrap();
+        vault.pages_deleted(|path| *path == page).1.unwrap();
         assert!(names(&vault, "A.html", "new").is_empty());
         assert_eq!(names(&vault, "A.html", "one"), ["one.html"]);
 

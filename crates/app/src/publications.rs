@@ -72,7 +72,7 @@ impl Local {
                         })
                         .transpose();
                     let private = (!local.copies.is_empty())
-                        .then(|| latest_copy(vault, &inbox.path))
+                        .then(|| latest_copy(vault, &local.copies, &inbox.path))
                         .flatten();
                     local.items.push(Item {
                         inbox,
@@ -87,10 +87,14 @@ impl Local {
     }
 }
 
-fn latest_copy(vault: &Vault, path: &NotePath) -> Option<(PrivateCopy, bool)> {
+fn latest_copy(
+    vault: &Vault,
+    records: &[PrivateRecord],
+    path: &NotePath,
+) -> Option<(PrivateCopy, bool)> {
     let note = vault.read(path).ok()?;
     let now = Revision::of(document(path, &note.text));
-    let copy = vault.private_copies(path, &now).ok()?.pop()?;
+    let copy = vault.private_copies_among(records, path, &now).pop()?;
     let current = copy.text == now;
     Some((copy, current))
 }
@@ -860,7 +864,8 @@ mod tests {
             vault.create(&page, "note").unwrap();
             vault.keep_first_private(&page, copy.clone()).unwrap();
         }
-        let gone = vault.pages_deleted(|_| true).unwrap();
+        let (gone, done) = vault.pages_deleted(|_| true);
+        done.unwrap();
         assert_eq!(gone, copies);
         let store = dir.path().join("client.json");
         std::fs::write(&store, format!(r#"{{"servers":{{"{server}":"session"}}}}"#)).unwrap();

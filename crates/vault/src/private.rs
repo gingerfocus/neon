@@ -34,12 +34,20 @@ impl Vault {
     /// The private copies of a document, oldest first. `text` is its [`crate::document`]: one
     /// that Neon did not see move is known by that.
     pub fn private_copies(&self, page: &NotePath, text: &Revision) -> Result<Vec<PrivateCopy>> {
-        let records = self.private_records()?;
-        Ok(self
-            .copies_of(&records, page, text)
+        Ok(self.private_copies_among(&self.private_records()?, page, text))
+    }
+
+    /// [`Vault::private_copies`] for a caller that has read the records already.
+    pub fn private_copies_among(
+        &self,
+        records: &[PrivateRecord],
+        page: &NotePath,
+        text: &Revision,
+    ) -> Vec<PrivateCopy> {
+        self.copies_of(records, page, text)
             .into_iter()
             .map(|at| records[at].copy.clone())
-            .collect())
+            .collect()
     }
 
     /// Remembers the copy of a document that was just published. Whatever was known
@@ -103,12 +111,25 @@ impl Vault {
         self.change_records_in(FILE, from_json, to_json, change)
     }
 
-    /// A document that moved during its upload is known by its text from then on.
+    /// A document that moved during its upload is looked for by its text: if just one
+    /// document has it, that is the one. Otherwise it is known by its text from then on.
     fn record(&self, page: &NotePath, copy: PrivateCopy) -> PrivateRecord {
-        PrivateRecord {
-            page: self.stamp(page).map(|_| page.clone()),
-            copy,
-        }
+        let page = if self.stamp(page).is_some() {
+            Some(page.clone())
+        } else {
+            self.only_one_with(&copy.text)
+        };
+        PrivateRecord { page, copy }
+    }
+
+    fn only_one_with(&self, text: &Revision) -> Option<NotePath> {
+        let has = |path: &NotePath| {
+            self.read(path)
+                .is_ok_and(|note| Revision::of(crate::document(path, &note.text)) == *text)
+        };
+        let mut found = self.list().ok()?.into_iter().filter(has);
+        let one = found.next()?;
+        found.next().is_none().then_some(one)
     }
 
     /// Which records are of this document. Text only counts for a record whose own
@@ -122,10 +143,15 @@ impl Vault {
             return known;
         }
         let is_gone = |known: &NotePath| self.stamp(known).is_none();
-        let mut same =
+        let same =
             which(&|record| record.copy.text == *text && record.page.as_ref().is_none_or(is_gone));
-        same.truncate(1);
-        same
+        // The older copies of the same document, whose deletion is still to be retried,
+        // come with it.
+        match same.first().map(|&at| &records[at].page) {
+            None => Vec::new(),
+            Some(None) => same[..1].to_vec(),
+            Some(Some(gone)) => which(&|record| record.page.as_ref() == Some(gone)),
+        }
     }
 }
 
@@ -213,7 +239,10 @@ mod tests {
         std::fs::write(dir.path().join(".neon/published.json"), "[{").unwrap();
         vault.move_note(&np("A.md"), &np("B.md")).unwrap();
         assert_eq!(ids(&vault, "B.md", "changed"), ["file:1"]);
-        assert!(vault.pages_deleted(|page| *page == np("B.md")).is_err());
+        let (copies, done) = vault.pages_deleted(|page| *page == np("B.md"));
+        assert!(done.is_err());
+        // Its copy is still handed back to be deleted from Kamio.
+        assert_eq!(copies, [copy("1", "now")]);
         assert_eq!(vault.private_records().unwrap()[0].page, None);
     }
 
@@ -226,14 +255,47 @@ mod tests {
                 .keep_first_private(&np(page), copy(id, "now"))
                 .unwrap();
         }
-        let gone = vault.pages_deleted(|page| page.as_str().starts_with("Inbox/"));
-        let gone: Vec<String> = gone.unwrap().into_iter().map(|copy| copy.id).collect();
+        let (gone, done) = vault.pages_deleted(|page| page.as_str().starts_with("Inbox/"));
+        done.unwrap();
+        let gone: Vec<String> = gone.into_iter().map(|copy| copy.id).collect();
         assert_eq!(gone, ["file:1", "file:2"]);
         // They stay remembered, apart from any new document, until Kamio lets them go.
         assert_eq!(vault.private_records().unwrap().len(), 3);
         assert!(ids(&vault, "Inbox/A.md", "other").is_empty());
         let again = vault.pages_deleted(|page| page.as_str().starts_with("Inbox/"));
-        assert!(again.unwrap().is_empty());
+        assert!(again.0.is_empty());
+    }
+
+    #[test]
+    fn a_document_moved_during_its_upload_keeps_its_copy() {
+        let (_dir, vault) = vault();
+        vault.create(&np("Inbox/A.md"), "now").unwrap();
+        vault
+            .move_note(&np("Inbox/A.md"), &np("Work/B.md"))
+            .unwrap();
+        vault
+            .keep_first_private(&np("Inbox/A.md"), copy("1", "now"))
+            .unwrap();
+        let (gone, _) = vault.pages_deleted(|page| *page == np("Work/B.md"));
+        assert_eq!(gone, [copy("1", "now")]);
+    }
+
+    #[test]
+    fn a_document_moved_outside_neon_brings_all_its_copies() {
+        let (dir, vault) = vault();
+        vault.create(&np("A.md"), "two").unwrap();
+        vault
+            .keep_first_private(&np("A.md"), copy("1", "one"))
+            .unwrap();
+        vault
+            .keep_next_private(&np("A.md"), copy("2", "two"), &Revision::of("one"))
+            .unwrap();
+        std::fs::rename(dir.path().join("A.md"), dir.path().join("C.md")).unwrap();
+        let older = vault.keep_next_private(&np("C.md"), copy("3", "three"), &Revision::of("two"));
+        let older: Vec<String> = older.unwrap().into_iter().map(|copy| copy.id).collect();
+        // The first one, whose deletion failed, is still tried again.
+        assert_eq!(older, ["file:1", "file:2"]);
+        assert_eq!(ids(&vault, "C.md", "x"), ["file:1", "file:2", "file:3"]);
     }
 
     #[test]
