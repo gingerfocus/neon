@@ -111,8 +111,8 @@ That makes it public: anyone with the link can read it. Neon remembers the addre
 `.neon/published.json` in the vault, also when you move or rename the page in Neon. A
 changed page gets a new address; Take Down removes every version. The first time, Neon asks for a login token from your Kamio account; it keeps only the
 session that gives, in the file the `kamio` command uses, so signing in with either is
-enough. The comment that names the agent and its sources is not sent. Agents cannot
-publish to the web through Neon.
+enough. The comment that names the agent and its sources is not sent. You can also publish HTML pages to Kamio and manage Kamio Links bookmarks through
+`neon-mcp`'s `kamio_*` tools, or open Kamio directly from the sidebar.
 
 Open **Publications** in the sidebar to check every inbox item against your Kamio
 uploads. You can publish an HTML page, open or copy a public link, and remove

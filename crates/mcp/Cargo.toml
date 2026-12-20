@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+neon-kamio.workspace = true
 neon-vault.workspace = true
 serde_json.workspace = true
 

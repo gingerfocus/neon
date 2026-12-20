@@ -16,12 +16,12 @@ const MAX_LIMIT: usize = 100;
 /// The most lines one list shows before it says how many more there are.
 const LIST_LIMIT: usize = 500;
 
-type Arguments = Map<String, Value>;
-type Outcome = Result<Vec<String>, Failed>;
-type Handler = fn(&Vault, &Arguments) -> Outcome;
+pub(crate) type Arguments = Map<String, Value>;
+pub(crate) type Outcome = Result<Vec<String>, Failed>;
 
 /// A call that failed, with the text the agent should read.
-struct Failed(String);
+#[derive(Debug)]
+pub(crate) struct Failed(pub(crate) String);
 
 impl From<VaultError> for Failed {
     fn from(error: VaultError) -> Self {
@@ -30,7 +30,7 @@ impl From<VaultError> for Failed {
 }
 
 pub fn definitions() -> Value {
-    json!([
+    let mut all = vec![
         tool(
             "search",
             "Search notes",
@@ -43,7 +43,7 @@ pub fn definitions() -> Value {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Most results to return."},
             }),
             &["query"],
-            annotations(true, false, true),
+            local_annotations(true, false, true),
         ),
         tool(
             "read",
@@ -56,7 +56,7 @@ pub fn definitions() -> Value {
                 "note": {"type": "string", "description": "The note's name or path, such as [[Orbits]] or Work/Orbits/Notes.md."},
             }),
             &["note"],
-            annotations(true, false, true),
+            local_annotations(true, false, true),
         ),
         tool(
             "links",
@@ -68,7 +68,7 @@ pub fn definitions() -> Value {
                 "note": {"type": "string", "description": "The note's name or path."},
             }),
             &["note"],
-            annotations(true, false, true),
+            local_annotations(true, false, true),
         ),
         tool(
             "list",
@@ -81,7 +81,7 @@ pub fn definitions() -> Value {
                 "folder": {"type": "string", "description": "A folder such as Inbox or Work/Orbits. Leave it out for the overview."},
             }),
             &[],
-            annotations(true, false, true),
+            local_annotations(true, false, true),
         ),
         tool(
             "publish",
@@ -106,7 +106,7 @@ pub fn definitions() -> Value {
                 "format": {"type": "string", "enum": ["markdown", "typst", "html"], "default": "markdown", "description": "markdown (the normal choice), typst for a paper, or html for a self-contained page."},
             }),
             &["title", "body", "agent"],
-            annotations(false, false, false),
+            local_annotations(false, false, false),
         ),
         tool(
             "update",
@@ -122,12 +122,14 @@ pub fn definitions() -> Value {
                 "body": {"type": "string", "description": "The whole new body, in the format it was published in, without front matter or a title heading."},
             }),
             &["note", "revision", "body"],
-            annotations(false, true, false),
+            local_annotations(false, true, false),
         ),
-    ])
+    ];
+    all.extend(crate::kamio::definitions());
+    Value::Array(all)
 }
 
-fn tool(
+pub(crate) fn tool(
     name: &str,
     title: &str,
     description: &str,
@@ -149,27 +151,52 @@ fn tool(
     })
 }
 
-fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
+pub(crate) fn annotations(
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> Value {
     json!({
         "readOnlyHint": read_only,
         "destructiveHint": destructive,
         "idempotentHint": idempotent,
-        "openWorldHint": false,
+        "openWorldHint": open_world,
     })
+}
+
+fn local_annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
+    annotations(read_only, destructive, idempotent, false)
+}
+
+/// Runs a tool that does not require an open vault.
+pub fn call_kamio_only(name: &str, arguments: &Arguments) -> Value {
+    to_result(
+        crate::kamio::default_client().and_then(|c| crate::kamio::call_only(&c, name, arguments)),
+    )
 }
 
 /// Runs a tool. `None` when no tool has that name.
 pub fn call(vault: &Vault, name: &str, arguments: &Arguments) -> Option<Value> {
-    let run: Handler = match name {
-        "search" => search,
-        "read" => read,
-        "links" => links,
-        "list" => list,
-        "publish" => publish,
-        "update" => update,
+    if crate::kamio::is_kamio_only(name) {
+        return Some(call_kamio_only(name, arguments));
+    }
+    let outcome = match name {
+        "search" => search(vault, arguments),
+        "read" => read(vault, arguments),
+        "links" => links(vault, arguments),
+        "list" => list(vault, arguments),
+        "publish" => publish(vault, arguments),
+        "update" => update(vault, arguments),
+        "kamio_publish_page" => crate::kamio::default_client()
+            .and_then(|client| crate::kamio::publish_page(vault, &client, arguments)),
         _ => return None,
     };
-    let (texts, is_error) = match run(vault, arguments) {
+    Some(to_result(outcome))
+}
+
+fn to_result(outcome: Outcome) -> Value {
+    let (texts, is_error) = match outcome {
         Ok(texts) => (texts, false),
         Err(Failed(text)) => (vec![text], true),
     };
@@ -177,7 +204,7 @@ pub fn call(vault: &Vault, name: &str, arguments: &Arguments) -> Option<Value> {
         .into_iter()
         .map(|text| json!({"type": "text", "text": text}))
         .collect();
-    Some(json!({"content": content, "isError": is_error}))
+    json!({"content": content, "isError": is_error})
 }
 
 /// The result of a call that could not run.
@@ -186,10 +213,10 @@ pub fn failed(message: &str) -> Value {
 }
 
 /// The arguments of one call, checked against what the tool takes.
-struct Args<'a>(&'a Arguments);
+pub(crate) struct Args<'a>(&'a Arguments);
 
 impl<'a> Args<'a> {
-    fn new(arguments: &'a Arguments, allowed: &[&str]) -> Result<Self, Failed> {
+    pub(crate) fn new(arguments: &'a Arguments, allowed: &[&str]) -> Result<Self, Failed> {
         match arguments
             .keys()
             .find(|key| !allowed.contains(&key.as_str()))
@@ -202,7 +229,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn text(&self, key: &str) -> Result<&'a str, Failed> {
+    pub(crate) fn text(&self, key: &str) -> Result<&'a str, Failed> {
         match self.0.get(key) {
             Some(Value::String(text)) => Ok(text),
             Some(_) => Err(Failed(format!("`{key}` must be text"))),
@@ -210,7 +237,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn optional_text(&self, key: &str) -> Result<Option<&'a str>, Failed> {
+    pub(crate) fn optional_text(&self, key: &str) -> Result<Option<&'a str>, Failed> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(_) => self.text(key).map(Some),
@@ -228,7 +255,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn strings(&self, key: &str) -> Result<Vec<String>, Failed> {
+    pub(crate) fn strings(&self, key: &str) -> Result<Vec<String>, Failed> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::Array(items)) => items
@@ -464,7 +491,7 @@ fn update(vault: &Vault, arguments: &Arguments) -> Outcome {
 
 /// The note a name, path or `[[link]]` refers to, or a message for the agent when
 /// it is missing or ambiguous.
-fn resolve(vault: &Vault, given: &str) -> Result<NotePath, Failed> {
+pub(crate) fn resolve(vault: &Vault, given: &str) -> Result<NotePath, Failed> {
     resolve_in(&Names::new(vault.list()?), given)
 }
 
@@ -622,7 +649,19 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["search", "read", "links", "list", "publish", "update"]
+            [
+                "search",
+                "read",
+                "links",
+                "list",
+                "publish",
+                "update",
+                "kamio_status",
+                "kamio_links_list",
+                "kamio_links_add",
+                "kamio_links_delete",
+                "kamio_publish_page",
+            ]
         );
         for tool in definitions.as_array().unwrap() {
             let schema = &tool["inputSchema"];
@@ -636,8 +675,9 @@ mod tests {
                     tool["name"]
                 );
             }
+            let expected_open_world = tool["name"].as_str().unwrap().starts_with("kamio_");
             assert_eq!(
-                tool["annotations"]["openWorldHint"], false,
+                tool["annotations"]["openWorldHint"], expected_open_world,
                 "{}",
                 tool["name"]
             );

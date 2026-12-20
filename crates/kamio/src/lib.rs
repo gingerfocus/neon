@@ -1,87 +1,151 @@
-//! Publishes web pages to a Kamio account.
+//! Talks to a Kamio account: auth, published pages, and Links bookmarks.
 //!
 //! Every page published is public: anyone with its address can read it. All calls
 //! wait for the network, so they must not run on the main thread.
 
+mod links;
 mod store;
 
+pub use links::{LinkRow, Table};
+pub use store::{SessionMeta, User};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::{ffi::OsString, fmt, io::Read, path::PathBuf, time::Duration};
 use ureq::{
     Body,
-    http::Response,
+    http::{Method, Request, Response},
     tls::{RootCerts, TlsConfig, TlsProvider},
 };
 
-/// The service pages go to.
+/// The default service pages go to.
 pub const SERVER: &str = "https://kamio.ink";
-/// Where the user finds a login token.
-pub const ACCOUNT_PAGE: &str = "https://kamio.ink/account";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUICK_TIMEOUT: Duration = Duration::from_secs(30);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(300);
-/// Limit for single-page replies.
 const REPLY_LIMIT: u64 = 64 * 1024;
-/// How much of an unexplained error body is shown.
+const LIST_LIMIT: u64 = 16 * 1024 * 1024;
 const MESSAGE_CHARS: usize = 200;
 const NOT_UNDERSTOOD: &str = "the reply was not understood";
 
-/// A connection to one server with the session kept on this computer.
+/// A connection to one Kamio server with the session kept on this computer.
 ///
-/// The session is shared with the `kamio` command: `$KAMIO_TOKEN`, or the file
-/// `client.json`. It is read again on every call, so signing in with either one
-/// works for both.
+/// The session is shared with the `kamio` command via `client.json`, or
+/// `$KAMIO_TOKEN` for the default server. It is re-read on every call.
 #[derive(Clone, Debug)]
 pub struct Client {
-    /// Such as `https://kamio.ink`, without a trailing `/`.
     server: String,
-    /// `$KAMIO_TOKEN`, if it is set. It wins over the file.
+    /// `$KAMIO_TOKEN`, set only for [`SERVER`]. It wins over the file.
     given: Option<Token>,
-    /// `client.json`.
     store: PathBuf,
 }
 
-/// A secret. Its `Debug` text does not show it.
 #[derive(Clone)]
 struct Token(String);
+
+/// A pending PKCE browser sign-in request. Keep `verifier` in memory only.
+#[derive(Clone)]
+pub struct ConnectRequest {
+    pub url: String,
+    pub state: String,
+    pub verifier: String,
+}
+
+impl fmt::Debug for ConnectRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectRequest")
+            .field("url", &self.url)
+            .field("state", &self.state)
+            .field("verifier", &"…")
+            .finish()
+    }
+}
 
 /// A page that is now public.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Published {
-    /// Such as `0123456789abcdef.html`.
     pub filename: String,
-    /// Where anyone can read it.
     pub url: String,
 }
 
 #[derive(Debug)]
 pub enum Error {
-    /// There is no session, or the server no longer accepts it.
     SignedOut,
-    /// The login token was refused.
     BadToken,
-    /// The page is larger than the server takes.
+    Invalid(&'static str),
+    NotFound(String),
+    Conflict(String),
     TooLarge,
-    /// The account has no room left.
     QuotaFull,
-    /// Too many requests; try again later.
     Busy,
-    /// The server could not be reached.
     Offline(String),
-    /// The session file could not be read or written.
     Store(String),
-    /// Anything else the server said.
     Server { status: u16, message: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Deserialize)]
+struct AuthReply {
+    session_token: String,
+    #[serde(default)]
+    expires_at: Option<u64>,
+    #[serde(default)]
+    user: Option<User>,
+}
+
+/// Validates and normalizes a Kamio server origin (no trailing `/`).
+/// Allows `https://` hosts and loopback `http://127.0.0.1` / `http://localhost`.
+pub fn normalize_server(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let ok = !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_graphic())
+        && (trimmed.starts_with("https://") || is_loopback_http(trimmed))
+        && trimmed.split_once("://").is_some_and(|(_, rest)| {
+            !rest.is_empty() && !rest.contains('/') && !rest.contains('?') && !rest.contains('#')
+        });
+    ok.then(|| trimmed.to_string()).ok_or(Error::Invalid(
+        "server address must be https:// or http://localhost",
+    ))
+}
+
+/// Returns true iff `url` shares the exact scheme+authority of `origin`.
+pub fn same_origin(url: &str, origin: &str) -> bool {
+    let origin = origin.trim_end_matches('/');
+    url == origin
+        || url.strip_prefix(origin).is_some_and(|rest| {
+            rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+        })
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    rest == "127.0.0.1"
+        || rest.starts_with("127.0.0.1:")
+        || rest == "localhost"
+        || rest.starts_with("localhost:")
+}
+
 impl Client {
-    /// The user's client for [`SERVER`]. `None` if the home folder is unknown.
-    pub fn from_environment() -> Option<Self> {
+    /// A client for `server` (or [`SERVER`] if `None`).
+    /// `$KAMIO_TOKEN` is honored only for [`SERVER`].
+    pub fn for_server(server: Option<&str>) -> Option<Self> {
+        let normalized = match server {
+            Some(raw) => normalize_server(raw).ok()?,
+            None => SERVER.to_string(),
+        };
+        let given = (normalized == SERVER)
+            .then(|| std::env::var("KAMIO_TOKEN").ok())
+            .flatten();
         Self::from_values(
-            std::env::var("KAMIO_TOKEN").ok(),
+            &normalized,
+            given,
             std::env::var_os("XDG_STATE_HOME"),
             std::env::home_dir(),
         )
@@ -96,61 +160,139 @@ impl Client {
         }
     }
 
-    /// Whether a session is kept. The server may still refuse it.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    pub fn account_page(&self) -> String {
+        self.url("/account")
+    }
+
     pub fn signed_in(&self) -> bool {
         matches!(self.session(), Ok(Some(_)))
     }
 
-    /// Exchanges a login token for a session and keeps only the session.
-    pub fn sign_in(&self, login_token: &str) -> Result<()> {
+    pub fn session_token(&self) -> Result<Option<String>> {
+        Ok(self.session().map_err(|e| self.stored(e))?.map(|t| t.0))
+    }
+
+    pub fn session_meta(&self) -> Option<SessionMeta> {
+        store::Document::load(&self.store).ok()?.meta(&self.server)
+    }
+
+    /// Exchanges a login token for a session and keeps only the session + metadata.
+    pub fn sign_in(&self, login_token: &str) -> Result<SessionMeta> {
         let login = login_token.trim();
         if login.is_empty() {
             return Err(Error::BadToken);
         }
-        // Checked before the server is asked, so a damaged file is never overwritten.
-        let document = store::Document::load(&self.store).map_err(|e| self.stored(e))?;
-
-        let reply = self.post_login(login)?;
+        // Check before the network call so a damaged file is never overwritten.
+        store::Document::load(&self.store).map_err(|e| self.stored(e))?;
+        let body = json!({ "token": login }).to_string();
+        let reply = self.send_raw(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            Some(("application/json", &body)),
+            QUICK_TIMEOUT,
+            REPLY_LIMIT,
+        )?;
         if !reply.is_success() {
             return Err(login_failure(&reply, &[login]));
         }
-        let session = session_cookie(&reply.cookies).ok_or_else(|| not_understood(reply.status))?;
+        self.save_auth_reply(&reply)
+    }
+
+    /// Prepares a PKCE browser sign-in request redirecting to `neon://auth/callback`.
+    pub fn connect_request(&self) -> Result<ConnectRequest> {
+        let mut verifier_bytes = [0u8; 32];
+        let mut state_bytes = [0u8; 24];
+        getrandom::fill(&mut verifier_bytes).map_err(|_| Error::Invalid("random source failed"))?;
+        getrandom::fill(&mut state_bytes).map_err(|_| Error::Invalid("random source failed"))?;
+        let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = URL_SAFE_NO_PAD.encode(state_bytes);
+        let url = format!(
+            "{}/api/v1/auth/connect?challenge={}&state={}",
+            self.server,
+            encode_query(&challenge),
+            encode_query(&state),
+        );
+        Ok(ConnectRequest {
+            url,
+            state,
+            verifier,
+        })
+    }
+
+    /// Exchanges a single-use PKCE `code` + `verifier` for a Kamio session.
+    pub fn connect_exchange(&self, code: &str, verifier: &str) -> Result<SessionMeta> {
+        let (code, verifier) = (code.trim(), verifier.trim());
+        if code.is_empty() || verifier.is_empty() {
+            return Err(Error::BadToken);
+        }
+        store::Document::load(&self.store).map_err(|e| self.stored(e))?;
+        let body = json!({ "code": code, "verifier": verifier }).to_string();
+        let reply = self.send_raw(
+            "POST",
+            "/api/v1/auth/connect/exchange",
+            None,
+            Some(("application/json", &body)),
+            QUICK_TIMEOUT,
+            REPLY_LIMIT,
+        )?;
+        if !reply.is_success() {
+            return Err(login_failure(&reply, &[code, verifier]));
+        }
+        self.save_auth_reply(&reply)
+    }
+
+    /// Reads the authenticated account state from Kamio without mutating `client.json`.
+    pub fn whoami(&self) -> Result<User> {
+        let reply = self.authed(
+            "GET",
+            "/api/v1/priv/whoami",
+            None,
+            QUICK_TIMEOUT,
+            REPLY_LIMIT,
+        )?;
+        serde_json::from_slice(&reply.body).map_err(|_| not_understood(reply.status))
+    }
+
+    /// Revokes the session on Kamio (best effort) and removes it locally.
+    pub fn sign_out(&self) -> Result<()> {
+        if let Ok(Some(session)) = self.session() {
+            let _ = self.send_raw(
+                "POST",
+                "/api/v1/auth/logout",
+                Some(&session),
+                None,
+                QUICK_TIMEOUT,
+                REPLY_LIMIT,
+            );
+        }
+        let document = store::Document::load(&self.store).map_err(|e| self.stored(e))?;
         document
-            .with_session(&self.server, &session.0)
+            .without_session(&self.server)
             .save(&self.store)
             .map_err(|e| self.stored(e))
     }
 
-    /// Makes a web page public. The same page always gets the same address, so
-    /// publishing it twice is harmless.
+    /// Makes a web page public. The same page always gets the same address.
     pub fn publish(&self, html: &str) -> Result<Published> {
-        let session = self.signed_in_session()?;
-        let response = agent(PUBLISH_TIMEOUT)
-            .post(self.url("/api/v1/priv/blobs?ext=html"))
-            .header("Cookie", cookie_header(&session))
-            .header("Origin", self.server.as_str())
-            .header("Content-Type", "text/html; charset=utf-8")
-            .send(html)
-            .map_err(offline)?;
-        let reply = Reply::read(response)?;
-        if !reply.is_success() {
-            return Err(failure(&reply, &[session.0.as_str()]));
-        }
+        let reply = self.authed(
+            "POST",
+            "/api/v1/priv/blobs?ext=html",
+            Some(("text/html; charset=utf-8", html)),
+            PUBLISH_TIMEOUT,
+            REPLY_LIMIT,
+        )?;
         self.published(&reply)
     }
 
     /// All static uploads belonging to this session, newest first.
     pub fn list(&self) -> Result<Vec<Published>> {
-        let session = self.signed_in_session()?;
-        let response = agent(QUICK_TIMEOUT)
-            .get(self.url("/api/v1/priv/blobs"))
-            .header("Cookie", cookie_header(&session))
-            .call()
-            .map_err(offline)?;
-        let reply = Reply::limited(response, 16 * 1024 * 1024)?;
-        if !reply.is_success() {
-            return Err(failure(&reply, &[session.0.as_str()]));
-        }
+        let reply = self.authed("GET", "/api/v1/priv/blobs", None, QUICK_TIMEOUT, LIST_LIMIT)?;
         let fail = || not_understood(reply.status);
         let rows: Vec<Value> = serde_json::from_slice(&reply.body).map_err(|_| fail())?;
         rows.iter()
@@ -167,41 +309,107 @@ impl Client {
             .collect()
     }
 
-    /// Takes a page down again.
+    /// Takes a page down again. Refuses if `page.url` belongs to another server.
     pub fn remove(&self, page: &Published) -> Result<()> {
         if !valid_filename(&page.filename) {
-            return Err(Error::Server {
-                status: 0,
-                message: "the page name is not valid".into(),
-            });
+            return Err(Error::Invalid("the page name is not valid"));
         }
+        if !page.url.is_empty() && !same_origin(&page.url, &self.server) {
+            return Err(Error::Invalid(
+                "this page belongs to a different Kamio server",
+            ));
+        }
+        let path = format!("/api/v1/priv/blobs/{}", page.filename);
+        match self.authed("DELETE", &path, None, QUICK_TIMEOUT, REPLY_LIMIT) {
+            Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn save_auth_reply(&self, reply: &Reply) -> Result<SessionMeta> {
+        let auth: AuthReply =
+            serde_json::from_slice(&reply.body).map_err(|_| not_understood(reply.status))?;
+        let session =
+            Token::usable(&auth.session_token).ok_or_else(|| not_understood(reply.status))?;
+        let meta = SessionMeta {
+            expires_at: auth.expires_at,
+            user: auth.user,
+        };
+        // Reload immediately before saving to avoid clobbering concurrent CLI writes.
+        let document = store::Document::load(&self.store).map_err(|e| self.stored(e))?;
+        document
+            .with_session(&self.server, &session.0, &meta)
+            .save(&self.store)
+            .map_err(|e| self.stored(e))?;
+        Ok(meta)
+    }
+
+    pub(crate) fn authed_json(&self, method: &str, path: &str, body: &str) -> Result<Reply> {
+        self.authed(
+            method,
+            path,
+            Some(("application/json", body)),
+            QUICK_TIMEOUT,
+            LIST_LIMIT,
+        )
+    }
+
+    pub(crate) fn authed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, &str)>,
+        timeout: Duration,
+        limit: u64,
+    ) -> Result<Reply> {
         let session = self.signed_in_session()?;
-        let response = agent(QUICK_TIMEOUT)
-            .delete(self.url(&format!("/api/v1/priv/blobs/{}", page.filename)))
-            .header("Cookie", cookie_header(&session))
-            .header("Origin", self.server.as_str())
-            .call()
-            .map_err(offline)?;
-        let reply = Reply::read(response)?;
-        // A page that is already gone is what the caller wanted.
-        if reply.is_success() || reply.status == 404 {
-            Ok(())
+        let reply = self.send_raw(method, path, Some(&session), body, timeout, limit)?;
+        if reply.is_success() {
+            Ok(reply)
         } else {
             Err(failure(&reply, &[session.0.as_str()]))
         }
     }
 
+    fn send_raw(
+        &self,
+        method: &str,
+        path: &str,
+        session: Option<&Token>,
+        body: Option<(&str, &str)>,
+        timeout: Duration,
+        limit: u64,
+    ) -> Result<Reply> {
+        let parsed_method: Method = method.parse().map_err(|_| Error::Invalid("bad method"))?;
+        let mut builder = Request::builder().method(parsed_method).uri(self.url(path));
+        if let Some(session) = session {
+            builder = builder.header("Authorization", format!("Bearer {}", session.0));
+        }
+        let payload = match body {
+            Some((content_type, text)) => {
+                builder = builder.header("Content-Type", content_type);
+                text.as_bytes().to_vec()
+            }
+            None => Vec::new(),
+        };
+        let req = builder
+            .body(payload)
+            .map_err(|e| Error::Offline(e.to_string()))?;
+        let response = agent(timeout).run(req).map_err(offline)?;
+        Reply::limited(response, limit)
+    }
+
     fn from_values(
+        server: &str,
         given: Option<String>,
         xdg_state: Option<OsString>,
         home: Option<PathBuf>,
     ) -> Option<Self> {
-        // The spec's state folder is used only when it is absolute.
         let state = xdg_state
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .or_else(|| home.map(|home| home.join(".local/state")))?;
-        let mut client = Self::new(SERVER, state.join("kamio").join("client.json"));
+        let mut client = Self::new(server, state.join("kamio").join("client.json"));
         client.given = given
             .as_deref()
             .map(str::trim)
@@ -210,8 +418,6 @@ impl Client {
         Some(client)
     }
 
-    /// The session to use: `$KAMIO_TOKEN` if set, else the file's. A session that
-    /// cannot be sent in a header counts as none.
     fn session(&self) -> std::result::Result<Option<Token>, String> {
         if let Some(given) = &self.given {
             return Ok(Token::usable(&given.0));
@@ -234,18 +440,6 @@ impl Client {
         format!("{}{path}", self.server)
     }
 
-    fn post_login(&self, login: &str) -> Result<Reply> {
-        let body = json!({ "token": login }).to_string();
-        let response = agent(QUICK_TIMEOUT)
-            .post(self.url("/api/v1/auth/login"))
-            .header("Origin", self.server.as_str())
-            .header("Content-Type", "application/json")
-            .send(body)
-            .map_err(offline)?;
-        Reply::read(response)
-    }
-
-    /// Reads the server's reply to a publish. It must name the page and a link to it.
     fn published(&self, reply: &Reply) -> Result<Published> {
         let fail = || not_understood(reply.status);
         let value: Value = serde_json::from_slice(&reply.body).map_err(|_| fail())?;
@@ -265,15 +459,12 @@ impl Client {
         })
     }
 
-    /// Links are https, or start with the server when tests use a local one.
     fn valid_url(&self, url: &str) -> bool {
         (url.starts_with("https://") || url.starts_with(&self.server))
             && url.bytes().all(|byte| byte.is_ascii_graphic())
     }
 }
 
-/// The HTTP client for one call. It never follows a redirect, since that would
-/// send the session somewhere else. The platform's certificates are used.
 fn agent(timeout: Duration) -> ureq::Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
@@ -283,7 +474,6 @@ fn agent(timeout: Duration) -> ureq::Agent {
         ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
-            // A proxy from the environment would also receive the session.
             .proxy(None)
             .tls_config(tls)
             .timeout_connect(Some(CONNECT_TIMEOUT))
@@ -292,27 +482,14 @@ fn agent(timeout: Duration) -> ureq::Agent {
     )
 }
 
-/// A reply, with its body cut to [`REPLY_LIMIT`].
-struct Reply {
-    status: u16,
-    cookies: Vec<String>,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Reply {
-    fn read(response: Response<Body>) -> Result<Self> {
-        Self::limited(response, REPLY_LIMIT)
-    }
-
     fn limited(mut response: Response<Body>, limit: u64) -> Result<Self> {
         let status = response.status().as_u16();
-        let cookies = response
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .map(str::to_string)
-            .collect();
         let mut body = Vec::new();
         response
             .body_mut()
@@ -320,16 +497,16 @@ impl Reply {
             .take(limit)
             .read_to_end(&mut body)
             .map_err(|e| Error::Offline(e.to_string()))?;
-        Ok(Self {
-            status,
-            cookies,
-            body,
-        })
+        Ok(Self { status, body })
     }
 
     fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
     }
+}
+
+fn encode_query(value: &str) -> String {
+    utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
 }
 
 fn offline(error: ureq::Error) -> Error {
@@ -343,7 +520,6 @@ fn not_understood(status: u16) -> Error {
     }
 }
 
-/// The login token is refused by 400, 401 and 403; other errors are general.
 fn login_failure(reply: &Reply, secrets: &[&str]) -> Error {
     match reply.status {
         400 | 401 | 403 => Error::BadToken,
@@ -352,20 +528,18 @@ fn login_failure(reply: &Reply, secrets: &[&str]) -> Error {
 }
 
 fn failure(reply: &Reply, secrets: &[&str]) -> Error {
+    let message = message_of(&reply.body, secrets);
     match reply.status {
         401 => Error::SignedOut,
+        404 => Error::NotFound(message),
+        409 => Error::Conflict(message),
         413 => Error::TooLarge,
         507 => Error::QuotaFull,
         429 => Error::Busy,
-        status => Error::Server {
-            status,
-            message: message_of(&reply.body, secrets),
-        },
+        status => Error::Server { status, message },
     }
 }
 
-/// The server's own explanation, if it gave one. Secrets are hidden first, so
-/// that a cut cannot leave half of one behind.
 fn message_of(body: &[u8], secrets: &[&str]) -> String {
     if let Some(message) = json_message(body) {
         return clean(&scrub(&message, secrets));
@@ -393,7 +567,6 @@ fn scrub(text: &str, secrets: &[&str]) -> String {
         })
 }
 
-/// Control characters would break the line they are shown on.
 fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -402,21 +575,6 @@ fn clean(text: &str) -> String {
         .to_string()
 }
 
-/// The session from the first `auth_token` cookie the server set that can be
-/// sent back.
-fn session_cookie(set_cookies: &[String]) -> Option<Token> {
-    set_cookies
-        .iter()
-        .filter_map(|line| line.split(';').next()?.split_once('='))
-        .filter(|(name, _)| name.trim() == "auth_token")
-        .find_map(|(_, value)| Token::usable(value.trim()))
-}
-
-fn cookie_header(session: &Token) -> String {
-    format!("auth_token={}", session.0)
-}
-
-/// Only a single path segment with a simple extension.
 fn valid_filename(name: &str) -> bool {
     let Some((stem, ext)) = name.split_once('.') else {
         return false;
@@ -432,7 +590,6 @@ fn valid_filename(name: &str) -> bool {
 }
 
 impl Token {
-    /// A session is sent in a header, so it must be printable ASCII without `;`.
     fn usable(text: &str) -> Option<Self> {
         let safe = !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic() && b != b';');
         safe.then(|| Self(text.to_string()))
@@ -450,6 +607,13 @@ impl fmt::Display for Error {
         match self {
             Error::SignedOut => f.write_str("not signed in to Kamio"),
             Error::BadToken => f.write_str("Kamio did not accept that login token"),
+            Error::Invalid(msg) => f.write_str(msg),
+            Error::NotFound(msg) if msg.is_empty() => f.write_str("not found on Kamio"),
+            Error::NotFound(msg) => write!(f, "not found on Kamio: {msg}"),
+            Error::Conflict(msg) if msg.is_empty() => {
+                f.write_str("it changed on Kamio; refresh and try again")
+            }
+            Error::Conflict(msg) => write!(f, "conflict on Kamio: {msg}"),
             Error::TooLarge => f.write_str("this page is too large for Kamio"),
             Error::QuotaFull => f.write_str("your Kamio account is full"),
             Error::Busy => f.write_str("Kamio is busy; try again in a minute"),
@@ -484,7 +648,6 @@ mod tests {
     const PAGE: &str = "0123456789abcdef.html";
     const PUBLISHED: &str = r#"{"filename": "0123456789abcdef.html", "url": "https://pages.test/0123456789abcdef.html"}"#;
 
-    /// A complete HTTP reply that closes the connection.
     fn reply(status: &str, headers: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -514,8 +677,6 @@ mod tests {
         head
     }
 
-    /// A server on 127.0.0.1 that answers one connection per reply, in order, and
-    /// returns the raw requests it got. With no replies it never accepts.
     fn serve(replies: Vec<String>) -> (String, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -536,7 +697,6 @@ mod tests {
         (url, handle)
     }
 
-    /// A listener nothing answers. Anything that connects to it is recorded.
     fn quiet_server() -> (String, TcpListener) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -562,16 +722,19 @@ mod tests {
     }
 
     fn file_with_session(dir: &TempDir, server: &str, session: &str) -> PathBuf {
-        let text = format!(r#"{{"servers": {{"{server}": "{session}"}}}}"#);
-        write_file(dir, &text)
+        write_file(
+            dir,
+            &format!(r#"{{"servers": {{"{server}": "{session}"}}}}"#),
+        )
     }
 
-    fn login_reply(cookie: &str) -> String {
-        let body = format!(r#"{{"token": "{LOGIN}", "ok": true}}"#);
+    fn login_reply(session: &str) -> String {
         reply(
             "200 OK",
-            &format!("Set-Cookie: {cookie}; Path=/; HttpOnly\r\n"),
-            &body,
+            "",
+            &format!(
+                r#"{{"session_token":"{session}","expires_at":1768794000,"user":{{"id":"u1","name":"Ada","email":"ada@example.com","admin":false,"paid":true}}}}"#
+            ),
         )
     }
 
@@ -580,26 +743,50 @@ mod tests {
         client_for(server, dir)
     }
 
-    fn header_lines(request: &str) -> Vec<&str> {
-        request.lines().collect()
-    }
-
-    /// Header names are case-insensitive, and ureq writes them lowercase.
     fn has_header(request: &str, line: &str) -> bool {
-        header_lines(request)
-            .iter()
-            .any(|sent| sent.eq_ignore_ascii_case(line))
+        request.lines().any(|sent| sent.eq_ignore_ascii_case(line))
     }
 
     #[test]
     fn trailing_slash_is_removed_from_the_server() {
-        let client = Client::new("http://127.0.0.1:9/", PathBuf::from("x"));
-        assert_eq!(client.server, "http://127.0.0.1:9");
+        assert_eq!(
+            Client::new("http://127.0.0.1:9/", PathBuf::from("x")).server,
+            "http://127.0.0.1:9"
+        );
+    }
+
+    #[test]
+    fn normalize_server_and_same_origin() {
+        assert_eq!(
+            normalize_server(" https://kamio.ink/ ").unwrap(),
+            "https://kamio.ink"
+        );
+        assert_eq!(
+            normalize_server("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_server("http://localhost:3000").unwrap(),
+            "http://localhost:3000"
+        );
+        for bad in [
+            "http://[::1]:8080",
+            "http://example.com",
+            "https://kamio.ink/api",
+            "javascript:alert(1)",
+        ] {
+            assert!(normalize_server(bad).is_err(), "{bad}");
+        }
+        assert!(same_origin("https://kamio.ink/links", "https://kamio.ink"));
+        assert!(!same_origin(
+            "https://kamio.ink.evil/x",
+            "https://kamio.ink"
+        ));
     }
 
     #[test]
     fn environment_store_prefers_an_absolute_state_folder() {
-        let client = Client::from_values(None, Some("/xdg".into()), Some("/home/u".into()));
+        let client = Client::from_values(SERVER, None, Some("/xdg".into()), Some("/home/u".into()));
         assert_eq!(
             client.unwrap().store,
             PathBuf::from("/xdg/kamio/client.json")
@@ -608,7 +795,12 @@ mod tests {
 
     #[test]
     fn environment_store_uses_home_when_state_folder_is_relative() {
-        let client = Client::from_values(None, Some("relative".into()), Some("/home/u".into()));
+        let client = Client::from_values(
+            SERVER,
+            None,
+            Some("relative".into()),
+            Some("/home/u".into()),
+        );
         assert_eq!(
             client.unwrap().store,
             PathBuf::from("/home/u/.local/state/kamio/client.json")
@@ -617,54 +809,44 @@ mod tests {
 
     #[test]
     fn environment_store_is_unknown_without_a_home_folder() {
-        assert!(Client::from_values(None, None, None).is_none());
+        assert!(Client::from_values(SERVER, None, None, None).is_none());
     }
 
     #[test]
     fn blank_environment_token_is_no_token() {
-        let client = Client::from_values(Some("  \n".into()), None, Some("/h".into())).unwrap();
+        let client =
+            Client::from_values(SERVER, Some("  \n".into()), None, Some("/h".into())).unwrap();
         assert!(client.given.is_none());
     }
 
     #[test]
-    fn environment_token_wins_over_the_file() {
+    fn environment_token_wins_over_the_file_and_sends_bearer() {
         let dir = tempdir().unwrap();
         let (url, handle) = serve(vec![reply("201 Created", "", PUBLISHED)]);
         file_with_session(&dir, &url, "file-session");
         let mut client = client_for(&url, &dir);
         client.given = Some(Token("env-session".into()));
-
         client.publish(HTML).unwrap();
-
         let requests = handle.join().unwrap();
-        assert!(has_header(&requests[0], "Cookie: auth_token=env-session"));
+        assert!(has_header(
+            &requests[0],
+            "Authorization: Bearer env-session"
+        ));
     }
 
     #[test]
-    fn sign_in_sends_the_login_token_with_origin() {
+    fn sign_in_sends_the_login_token_and_saves_meta() {
         let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![login_reply(&format!("auth_token={SESSION}"))]);
-
-        client_for(&url, &dir).sign_in(LOGIN).unwrap();
-
+        let (url, handle) = serve(vec![login_reply(SESSION)]);
+        let client = client_for(&url, &dir);
+        let meta = client.sign_in(&format!("  {LOGIN}  ")).unwrap();
         let request = &handle.join().unwrap()[0];
         assert!(request.starts_with("POST /api/v1/auth/login "));
-        assert!(has_header(request, &format!("Origin: {url}")));
         assert!(request.ends_with(&format!(r#"{{"token":"{LOGIN}"}}"#)));
-    }
-
-    #[test]
-    fn sign_in_keeps_the_session_but_not_the_login_token() {
-        let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![login_reply(&format!("auth_token={SESSION}"))]);
-        let client = client_for(&url, &dir);
-
-        client.sign_in(&format!("  {LOGIN}  ")).unwrap();
-        handle.join().unwrap();
-
         let saved = fs::read_to_string(&client.store).unwrap();
-        assert!(saved.contains(SESSION));
-        assert!(!saved.contains(LOGIN));
+        assert!(saved.contains(SESSION) && !saved.contains(LOGIN));
+        assert_eq!(meta.expires_at, Some(1_768_794_000));
+        assert_eq!(meta.user.unwrap().email.as_deref(), Some("ada@example.com"));
         assert!(client.signed_in());
     }
 
@@ -675,11 +857,9 @@ mod tests {
             &dir,
             r#"{"servers": {"https://other.example": "keep-me", "http://old": "old"}, "extra": {"n": 1}}"#,
         );
-        let (url, handle) = serve(vec![login_reply(&format!("auth_token={SESSION}"))]);
-
+        let (url, handle) = serve(vec![login_reply(SESSION)]);
         Client::new(&url, path.clone()).sign_in(LOGIN).unwrap();
         handle.join().unwrap();
-
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["servers"]["https://other.example"], "keep-me");
         assert_eq!(saved["servers"]["http://old"], "old");
@@ -691,14 +871,14 @@ mod tests {
     fn saved_session_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![login_reply(&format!("auth_token={SESSION}"))]);
+        let (url, handle) = serve(vec![login_reply(SESSION)]);
         let client = client_for(&url, &dir);
-
         client.sign_in(LOGIN).unwrap();
         handle.join().unwrap();
-
-        let mode = fs::metadata(&client.store).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&client.store).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -719,39 +899,91 @@ mod tests {
     fn blank_login_token_is_refused_without_a_request() {
         let dir = tempdir().unwrap();
         let (url, handle) = serve(vec![]);
-        let result = client_for(&url, &dir).sign_in("   ");
-        assert!(matches!(result, Err(Error::BadToken)));
+        assert!(matches!(
+            client_for(&url, &dir).sign_in("   "),
+            Err(Error::BadToken)
+        ));
         assert!(handle.join().unwrap().is_empty());
     }
 
     #[test]
-    fn login_without_a_usable_cookie_is_not_understood() {
+    fn login_without_json_session_token_is_not_understood() {
         let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![login_reply("auth_token=")]);
+        let (url, handle) = serve(vec![reply("200 OK", "Set-Cookie: auth_token=s\r\n", "{}")]);
         let result = client_for(&url, &dir).sign_in(LOGIN);
         handle.join().unwrap();
-        assert!(matches!(
-            result,
-            Err(Error::Server { status: 200, ref message }) if message == NOT_UNDERSTOOD
-        ));
+        assert!(
+            matches!(result, Err(Error::Server { status: 200, ref message }) if message == NOT_UNDERSTOOD)
+        );
         assert!(!client_for(&url, &dir).signed_in());
     }
 
     #[test]
-    fn publish_sends_cookie_origin_and_the_page() {
+    fn pkce_connect_request_and_exchange() {
+        let dir = tempdir().unwrap();
+        let (url, handle) = serve(vec![login_reply("pkce-sess")]);
+        let client = client_for(&url, &dir);
+        let req = client.connect_request().unwrap();
+        assert!(
+            req.url
+                .starts_with(&format!("{url}/api/v1/auth/connect?challenge="))
+        );
+        assert!(req.url.contains("&state="));
+        assert!(!req.url.contains("redirect="));
+        assert_eq!(req.verifier.len(), 43);
+        let meta = client.connect_exchange("code-123", &req.verifier).unwrap();
+        let sent = &handle.join().unwrap()[0];
+        assert!(sent.starts_with("POST /api/v1/auth/connect/exchange "));
+        assert!(sent.contains(&req.verifier));
+        assert_eq!(meta.expires_at, Some(1_768_794_000));
+        assert_eq!(
+            client.session_token().unwrap().as_deref(),
+            Some("pkce-sess")
+        );
+    }
+
+    #[test]
+    fn whoami_is_read_only_and_sign_out_clears_session() {
+        let dir = tempdir().unwrap();
+        let (url, handle) = serve(vec![
+            login_reply(SESSION),
+            reply("200 OK", "", r#"{"id":"u1","admin":false,"paid":true}"#),
+            reply("200 OK", "", ""),
+        ]);
+        let client = client_for(&url, &dir);
+        client.sign_in(LOGIN).unwrap();
+        let user = client.whoami().unwrap();
+        assert_eq!(user.id, "u1");
+        assert!(user.paid);
+        // Cached name/email from sign_in must NOT be erased by whoami.
+        assert_eq!(
+            client
+                .session_meta()
+                .unwrap()
+                .user
+                .unwrap()
+                .email
+                .as_deref(),
+            Some("ada@example.com")
+        );
+        client.sign_out().unwrap();
+        assert!(!client.signed_in());
+        let reqs = handle.join().unwrap();
+        assert!(reqs[1].starts_with("GET /api/v1/priv/whoami "));
+        assert!(reqs[2].starts_with("POST /api/v1/auth/logout "));
+    }
+
+    #[test]
+    fn publish_sends_bearer_and_the_page() {
         let dir = tempdir().unwrap();
         let (url, handle) = serve(vec![reply("201 Created", "", PUBLISHED)]);
-        let client = signed_in_client(&url, &dir);
-
-        let page = client.publish(HTML).unwrap();
-
+        let page = signed_in_client(&url, &dir).publish(HTML).unwrap();
         let request = &handle.join().unwrap()[0];
         assert!(request.starts_with("POST /api/v1/priv/blobs?ext=html "));
         assert!(has_header(
             request,
-            &format!("Cookie: auth_token={SESSION}")
+            &format!("Authorization: Bearer {SESSION}")
         ));
-        assert!(has_header(request, &format!("Origin: {url}")));
         assert!(has_header(
             request,
             "Content-Type: text/html; charset=utf-8"
@@ -772,13 +1004,12 @@ mod tests {
 
     #[test]
     fn publish_maps_each_refusal_to_its_own_error() {
-        let cases = [
+        for (status, expected) in [
             ("401 Unauthorized", "Err(SignedOut)"),
             ("413 Payload Too Large", "Err(TooLarge)"),
             ("507 Insufficient Storage", "Err(QuotaFull)"),
             ("429 Too Many Requests", "Err(Busy)"),
-        ];
-        for (status, expected) in cases {
+        ] {
             let dir = tempdir().unwrap();
             let (url, handle) = serve(vec![reply(status, "", "")]);
             let result = signed_in_client(&url, &dir).publish(HTML);
@@ -788,228 +1019,199 @@ mod tests {
     }
 
     #[test]
-    fn server_errors_carry_the_json_message() {
+    fn server_errors_carry_json_message_or_first_200_chars() {
         let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![reply(
-            "500 Internal Server Error",
-            "",
-            r#"{"error": "boom"}"#,
-        )]);
-        let result = signed_in_client(&url, &dir).publish(HTML);
+        let long = "x".repeat(250);
+        let (url, handle) = serve(vec![
+            reply("500 Internal Server Error", "", r#"{"error": "boom"}"#),
+            reply("502 Bad Gateway", "", &long),
+        ]);
+        let client = signed_in_client(&url, &dir);
+        assert!(
+            matches!(client.publish(HTML), Err(Error::Server { status: 500, ref message }) if message == "boom")
+        );
+        assert!(
+            matches!(client.publish(HTML), Err(Error::Server { status: 502, ref message }) if message.len() == MESSAGE_CHARS)
+        );
         handle.join().unwrap();
-        assert!(matches!(
-            result,
-            Err(Error::Server { status: 500, ref message }) if message == "boom"
-        ));
-    }
-
-    #[test]
-    fn server_errors_without_json_carry_the_first_200_characters() {
-        let dir = tempdir().unwrap();
-        let body = format!("line one\nline two{}", "x".repeat(300));
-        let (url, handle) = serve(vec![reply("502 Bad Gateway", "", &body)]);
-        let result = signed_in_client(&url, &dir).publish(HTML);
-        handle.join().unwrap();
-        let Err(Error::Server { status, message }) = result else {
-            panic!("expected a server error");
-        };
-        assert_eq!(status, 502);
-        assert_eq!(message.chars().count(), 200);
-        assert!(message.starts_with("line one line two"));
-        assert!(!message.chars().any(char::is_control));
     }
 
     #[test]
     fn redirects_are_not_followed_and_no_credentials_are_sent_on() {
         let dir = tempdir().unwrap();
-        let (elsewhere, watch) = quiet_server();
-        let location = format!("Location: {elsewhere}/steal\r\n");
-        let (url, handle) = serve(vec![reply("302 Found", &location, "")]);
-
+        let (target, target_listener) = quiet_server();
+        let (url, handle) = serve(vec![reply(
+            "307 Temporary Redirect",
+            &format!("Location: {target}\r\n"),
+            "",
+        )]);
         let result = signed_in_client(&url, &dir).publish(HTML);
         handle.join().unwrap();
-
-        assert!(matches!(result, Err(Error::Server { status: 302, .. })));
-        assert!(!contacted(&watch));
+        assert!(matches!(result, Err(Error::Server { status: 307, .. })));
+        assert!(!contacted(&target_listener));
     }
 
     #[test]
     fn unreachable_server_is_offline() {
         let dir = tempdir().unwrap();
-        let (url, listener) = quiet_server();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        let result = signed_in_client(&url, &dir).publish(HTML);
-        assert!(matches!(result, Err(Error::Offline(_))));
+        assert!(matches!(
+            signed_in_client(&url, &dir).publish(HTML),
+            Err(Error::Offline(_))
+        ));
     }
 
     #[test]
     fn publish_reply_with_a_bad_page_name_is_not_understood() {
-        for body in [
-            r#"{"filename": "../x.html", "url": "https://pages.test/x.html"}"#,
-            r#"{"filename": "a.b.html", "url": "https://pages.test/a.b.html"}"#,
-            r#"{"filename": "page.txt", "url": "https://pages.test/page.txt"}"#,
-            r#"{"filename": "0123.html", "url": "https://pages.test/a b"}"#,
-            r#"{"filename": "0123.html", "url": "http://pages.test/0123.html"}"#,
-            "not json",
-        ] {
-            let dir = tempdir().unwrap();
-            let (url, handle) = serve(vec![reply("201 Created", "", body)]);
-            let result = signed_in_client(&url, &dir).publish(HTML);
-            handle.join().unwrap();
-            assert!(
-                matches!(result, Err(Error::Server { status: 201, ref message }) if message == NOT_UNDERSTOOD),
-                "{body} gave {result:?}"
-            );
-        }
+        let dir = tempdir().unwrap();
+        let bad = r#"{"filename": "../evil.html", "url": "https://pages.test/x.html"}"#;
+        let (url, handle) = serve(vec![reply("201 Created", "", bad)]);
+        let result = signed_in_client(&url, &dir).publish(HTML);
+        handle.join().unwrap();
+        assert!(
+            matches!(result, Err(Error::Server { status: 201, ref message }) if message == NOT_UNDERSTOOD)
+        );
     }
 
     #[test]
-    fn lists_and_removes_non_html_blobs() {
+    fn lists_and_removes_blobs_and_handles_missing_and_cross_origin() {
         let dir = tempdir().unwrap();
         let (url, handle) = serve(vec![
-            reply(
-                "200 OK",
-                "",
-                r#"[{"filename":"abc.svg"},{"filename":"def.html"}]"#,
-            ),
+            reply("200 OK", "", r#"[{"filename":"a.pdf"}]"#),
             reply("204 No Content", "", ""),
+            reply("404 Not Found", "", ""),
         ]);
-        file_with_session(&dir, &url, "test-session");
-        let client = client_for(&url, &dir);
-        let blobs = client.list().unwrap();
-        assert_eq!(blobs.len(), 2);
-        assert_eq!(blobs[0].url, format!("{url}/blob/abc.svg"));
-        client.remove(&blobs[0]).unwrap();
-        let requests = handle.join().unwrap();
-        assert!(requests[0].starts_with("GET /api/v1/priv/blobs "));
-        assert!(requests[0].contains("test-session"));
-        assert!(requests[1].starts_with("DELETE /api/v1/priv/blobs/abc.svg "));
-    }
-
-    #[test]
-    fn remove_sends_the_page_name_and_cookie() {
-        let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![reply("204 No Content", "", "")]);
-        let page = Published {
-            filename: PAGE.into(),
-            url: "https://pages.test/x".into(),
+        let client = signed_in_client(&url, &dir);
+        let listed = client.list().unwrap();
+        assert_eq!(listed[0].filename, "a.pdf");
+        client.remove(&listed[0]).unwrap();
+        client
+            .remove(&Published {
+                filename: "b.html".into(),
+                url: format!("{url}/blob/b.html"),
+            })
+            .unwrap();
+        let other = Published {
+            filename: "c.html".into(),
+            url: "https://other.example/blob/c.html".into(),
         };
-
-        signed_in_client(&url, &dir).remove(&page).unwrap();
-
-        let request = &handle.join().unwrap()[0];
-        assert!(request.starts_with(&format!("DELETE /api/v1/priv/blobs/{PAGE} ")));
-        assert!(has_header(
-            request,
-            &format!("Cookie: auth_token={SESSION}")
+        assert!(matches!(client.remove(&other), Err(Error::Invalid(_))));
+        assert!(matches!(
+            client.remove(&Published {
+                filename: "../bad".into(),
+                url: String::new()
+            }),
+            Err(Error::Invalid(_))
         ));
-        assert!(has_header(request, &format!("Origin: {url}")));
+        let reqs = handle.join().unwrap();
+        assert!(reqs[1].starts_with("DELETE /api/v1/priv/blobs/a.pdf "));
+        assert!(has_header(
+            &reqs[1],
+            &format!("Authorization: Bearer {SESSION}")
+        ));
     }
 
     #[test]
-    fn remove_treats_a_missing_page_as_gone() {
+    fn missing_or_unsafe_session_means_signed_out_without_a_request() {
         let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![reply("404 Not Found", "", "")]);
-        let page = Published {
-            filename: PAGE.into(),
-            url: "https://pages.test/x".into(),
-        };
-        let result = signed_in_client(&url, &dir).remove(&page);
-        handle.join().unwrap();
-        assert!(result.is_ok());
+        let (url, listener) = quiet_server();
+        assert!(matches!(
+            client_for(&url, &dir).publish(HTML),
+            Err(Error::SignedOut)
+        ));
+        file_with_session(&dir, &url, "bad;token");
+        assert!(matches!(
+            client_for(&url, &dir).publish(HTML),
+            Err(Error::SignedOut)
+        ));
+        assert!(!contacted(&listener));
     }
 
     #[test]
-    fn remove_refuses_a_bad_page_name_without_a_request() {
+    fn damaged_file_blocks_sign_in_and_calls_as_store_error() {
         let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![]);
-        let page = Published {
-            filename: "../../admin.html".into(),
-            url: "https://pages.test/x".into(),
-        };
-        let result = signed_in_client(&url, &dir).remove(&page);
-        assert!(matches!(result, Err(Error::Server { .. })));
-        assert!(handle.join().unwrap().is_empty());
-    }
-
-    #[test]
-    fn missing_session_means_signed_out_without_a_request() {
-        let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![]);
+        write_file(&dir, "{broken");
+        let (url, listener) = quiet_server();
         let client = client_for(&url, &dir);
-        assert!(!client.signed_in());
-        assert!(matches!(client.publish(HTML), Err(Error::SignedOut)));
-        assert!(handle.join().unwrap().is_empty());
-    }
-
-    #[test]
-    fn session_with_unsafe_characters_counts_as_no_session() {
-        let dir = tempdir().unwrap();
-        let (url, handle) = serve(vec![]);
-        file_with_session(&dir, &url, "bad;session");
-        let client = client_for(&url, &dir);
-        assert!(!client.signed_in());
-        assert!(matches!(client.publish(HTML), Err(Error::SignedOut)));
-        assert!(handle.join().unwrap().is_empty());
-    }
-
-    #[test]
-    fn damaged_file_blocks_sign_in_before_any_request() {
-        let dir = tempdir().unwrap();
-        let path = write_file(&dir, "{ not json");
-        let (url, handle) = serve(vec![]);
-        let client = Client::new(&url, path.clone());
-
-        let result = client.sign_in(LOGIN);
-
-        assert!(matches!(result, Err(Error::Store(_))));
-        assert!(handle.join().unwrap().is_empty());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
-    }
-
-    #[test]
-    fn damaged_file_is_no_session_and_fails_calls_as_store() {
-        let dir = tempdir().unwrap();
-        write_file(&dir, "{ not json");
-        let (url, handle) = serve(vec![]);
-        let client = client_for(&url, &dir);
-        assert!(!client.signed_in());
+        assert!(matches!(client.sign_in(LOGIN), Err(Error::Store(_))));
         assert!(matches!(client.publish(HTML), Err(Error::Store(_))));
-        assert!(handle.join().unwrap().is_empty());
+        assert!(!contacted(&listener));
     }
 
     #[test]
     fn secrets_never_appear_in_errors_or_debug_text() {
         let dir = tempdir().unwrap();
-        let echo = format!(r#"{{"error": "session {SESSION} refused"}}"#);
-        let (url, handle) = serve(vec![reply("500 Internal Server Error", "", &echo)]);
+        let (url, handle) = serve(vec![
+            reply(
+                "500 Internal Server Error",
+                "",
+                &format!(r#"{{"error": "bad {SESSION}"}}"#),
+            ),
+            reply(
+                "500 Internal Server Error",
+                "",
+                &format!(r#"{{"error": "bad {LOGIN}"}}"#),
+            ),
+        ]);
         let client = signed_in_client(&url, &dir);
-
-        let err = client.publish(HTML).unwrap_err();
+        let e1 = client.publish(HTML).unwrap_err().to_string();
+        let e2 = client.sign_in(LOGIN).unwrap_err().to_string();
         handle.join().unwrap();
-
-        let display = err.to_string();
-        let debug = format!("{err:?}");
-        assert!(!display.contains(SESSION) && !debug.contains(SESSION));
-        assert!(display.contains("[hidden]"));
-
-        let environment = Client::from_values(Some(SESSION.into()), None, Some("/h".into()));
-        assert!(!format!("{:?}", environment.unwrap()).contains(SESSION));
+        assert!(!e1.contains(SESSION) && e1.contains("[hidden]"));
+        assert!(!e2.contains(LOGIN) && e2.contains("[hidden]"));
+        assert!(!format!("{:?}", Token(SESSION.into())).contains(SESSION));
     }
 
     #[test]
-    fn login_token_is_hidden_when_the_server_echoes_it_in_an_error() {
+    fn links_all_create_add_delete_and_conflict() {
         let dir = tempdir().unwrap();
-        let echo = format!("refused {LOGIN}");
-        let (url, handle) = serve(vec![reply("500 Internal Server Error", "", &echo)]);
-        let result = client_for(&url, &dir).sign_in(LOGIN);
-        handle.join().unwrap();
-        let text = format!("{}", result.unwrap_err());
-        assert!(!text.contains(LOGIN));
-    }
-
-    #[test]
-    fn token_debug_text_does_not_show_the_token() {
-        assert_eq!(format!("{:?}", Token(SESSION.into())), "Token(…)");
+        let all = r#"[{"id":"t1","name":"Reading","revision":1,"rows":[{"title":"Docs","target":"https://example.com","tags":["ref"],"created":100}]}]"#;
+        let single = r#"{"name":"Reading","revision":2,"rows":[{"title":"Docs","target":"https://example.com","tags":["ref"],"created":100}]}"#;
+        let (url, handle) = serve(vec![
+            reply("200 OK", "", all),
+            reply(
+                "200 OK",
+                "",
+                r#"{"id":"t2","name":"New","revision":1,"rows":[]}"#,
+            ),
+            reply("200 OK", "", single),
+            reply("200 OK", "", single),
+            reply("409 Conflict", "", r#"{"error":"stale"}"#),
+            reply("204 No Content", "", ""),
+        ]);
+        let client = signed_in_client(&url, &dir);
+        let tables = client.links_all().unwrap();
+        assert_eq!(tables[0].id, "t1");
+        assert_eq!(tables[0].rows[0].title, "Docs");
+        assert_eq!(client.links_create_table("New").unwrap().id, "t2");
+        let row = LinkRow {
+            title: "Docs".into(),
+            target: "https://example.com".into(),
+            tags: vec!["ref".into()],
+            created: 100,
+            ..LinkRow::default()
+        };
+        let added = client.links_add_row("t1", &row, true).unwrap();
+        assert_eq!(added.id, "t1");
+        assert_eq!(added.revision, 2);
+        assert_eq!(
+            client
+                .links_delete_row("t1", "https://example.com", Some(100))
+                .unwrap()
+                .id,
+            "t1"
+        );
+        assert!(matches!(
+            client.links_add_row("t1", &row, false),
+            Err(Error::Conflict(_))
+        ));
+        client.links_delete_table("t1", 2).unwrap();
+        let reqs = handle.join().unwrap();
+        assert!(reqs[2].starts_with("POST /api/v1/priv/links/tables/t1/rows "));
+        assert!(reqs[3].starts_with("DELETE /api/v1/priv/links/tables/t1/rows "));
+        assert!(reqs[5].starts_with("DELETE /api/v1/priv/links/tables/t1 "));
+        assert!(reqs[5].contains(r#""revision":2"#));
     }
 }

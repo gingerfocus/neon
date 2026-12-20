@@ -14,5 +14,15 @@
 	<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key><string>io.github.gingerfocus.neon</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>neon</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

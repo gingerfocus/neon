@@ -24,3 +24,15 @@ pub fn chosen_vault() -> Option<PathBuf> {
     let settings: serde_json::Value = serde_json::from_slice(&text).ok()?;
     Some(PathBuf::from(settings.get("vault")?.as_str()?))
 }
+
+/// The Kamio server configured in Neon's settings, if any.
+pub fn chosen_kamio_server() -> Option<String> {
+    let text = std::fs::read(settings_file()?).ok()?;
+    let settings: serde_json::Value = serde_json::from_slice(&text).ok()?;
+    settings
+        .get("kamio_server")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}

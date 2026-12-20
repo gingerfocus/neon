@@ -5545,6 +5545,7 @@ dependencies = [
  "neon-typst",
  "neon-vault",
  "notify",
+ "percent-encoding",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -5558,7 +5559,12 @@ dependencies = [
 name = "neon-kamio"
 version = "0.2.3"
 dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "percent-encoding",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "ureq",
 ]
@@ -5567,6 +5573,7 @@ dependencies = [
 name = "neon-mcp"
 version = "0.2.3"
 dependencies = [
+ "neon-kamio",
  "neon-vault",
  "serde_json",
  "tempfile",

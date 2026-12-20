@@ -13,7 +13,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use neon_kamio::{ACCOUNT_PAGE, Client, Error, Published};
+use neon_kamio::{Client, Error, Published};
 use neon_vault::{Address, NotePath, Revision, Vault};
 
 use crate::web::Page;
@@ -62,6 +62,13 @@ impl PublishBar {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.current = Revision::of(&self.page.text());
         self.find_addresses();
+        cx.notify();
+    }
+
+    /// Replaces the Kamio client (for example after changing server in Settings).
+    pub fn set_client(&mut self, client: Option<Client>, cx: &mut Context<Self>) {
+        self.kamio = client;
+        self.problem = None;
         cx.notify();
     }
 
@@ -209,7 +216,7 @@ impl PublishBar {
         let token = token.read(cx).value().to_string();
         self.ask(
             "Signing in…",
-            move |kamio| kamio.sign_in(&token),
+            move |kamio| kamio.sign_in(&token).map(|_| ()),
             |this, (), window, cx| this.publish(window, cx),
             window,
             cx,
@@ -302,8 +309,12 @@ impl Render for PublishBar {
                 .child(div().w(px(280.)).child(field))
                 .child(Self::button("sign-in", "Sign In and Publish", cx, Self::sign_in).primary())
                 .child(
-                    Self::button("get-token", "Get a Token", cx, |_, _, cx| {
-                        cx.open_url(ACCOUNT_PAGE);
+                    Self::button("get-token", "Get a Token", cx, |this, _, cx| {
+                        let url = this.kamio.as_ref().map_or_else(
+                            || format!("{}/account", neon_kamio::SERVER),
+                            Client::account_page,
+                        );
+                        cx.open_url(&url);
                     })
                     .outline(),
                 )
@@ -365,15 +376,17 @@ pub(crate) mod tests {
     use crate::web::Content;
 
     /// A Kamio that gives each request the next reply, and returns what it was asked.
-    pub(crate) fn kamio(replies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
+    pub(crate) fn kamio(replies: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
+        let server_url = address.clone();
         let served = thread::spawn(move || {
             let mut asked = Vec::new();
             for reply in replies {
                 let (mut stream, _) = listener.accept().unwrap();
                 asked.push(request(&mut stream));
-                let (head, body) = reply.split_once("\n\n").unwrap_or((reply, ""));
+                let reply = reply.replace("$SERVER", &server_url);
+                let (head, body) = reply.split_once("\n\n").unwrap_or((reply.as_str(), ""));
                 let head = head.replace('\n', "\r\n");
                 let length = body.len();
                 write!(
@@ -442,26 +455,31 @@ pub(crate) mod tests {
     }
 
     pub(crate) const PAGE: &str =
-        "201 Created\n\n{\"filename\":\"abc.html\",\"url\":\"https://kamio.ink/blob/abc.html\"}";
+        "201 Created\n\n{\"filename\":\"abc.html\",\"url\":\"$SERVER/blob/abc.html\"}";
 
     const NEXT_PAGE: &str =
-        "201 Created\n\n{\"filename\":\"def.html\",\"url\":\"https://kamio.ink/blob/def.html\"}";
+        "201 Created\n\n{\"filename\":\"def.html\",\"url\":\"$SERVER/blob/def.html\"}";
 
     #[gpui_kit::test]
     fn one_click_publishes_the_page_and_another_takes_it_down(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (server, served) = kamio(vec![PAGE, NEXT_PAGE, "200 OK", "200 OK"]);
+        let (server, served) = kamio(vec![
+            PAGE.into(),
+            NEXT_PAGE.into(),
+            "200 OK".into(),
+            "200 OK".into(),
+        ]);
         let store = dir.path().join("client.json");
         std::fs::write(&store, format!(r#"{{"servers":{{"{server}":"session"}}}}"#)).unwrap();
         let (bar, cx) = bar(cx, &server, &store);
 
         click(cx, "publish");
         bar.read_with(cx, |bar, _| {
-            assert_eq!(bar.published[0].url, "https://kamio.ink/blob/abc.html");
+            assert_eq!(bar.published[0].url, format!("{server}/blob/abc.html"));
         });
         click(cx, "copy-link");
         let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
-        assert_eq!(copied.unwrap(), "https://kamio.ink/blob/abc.html");
+        assert_eq!(copied.unwrap(), format!("{server}/blob/abc.html"));
 
         // An agent's new version can be published in turn.
         cx.update(|window, cx| {
@@ -491,7 +509,7 @@ pub(crate) mod tests {
         });
         click(cx, "copy-link");
         let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
-        assert_eq!(copied.unwrap(), "https://kamio.ink/blob/def.html");
+        assert_eq!(copied.unwrap(), format!("{server}/blob/def.html"));
 
         click(cx, "take-down");
         bar.read_with(cx, |bar, _| {
@@ -510,9 +528,9 @@ pub(crate) mod tests {
     fn publishing_signed_out_asks_for_a_token_and_then_goes_on(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (server, served) = kamio(vec![
-            "401 Unauthorized",
-            "200 OK\nSet-Cookie: auth_token=session; Secure\n\n{}",
-            PAGE,
+            "401 Unauthorized".into(),
+            "200 OK\n\n{\"session_token\":\"session\"}".into(),
+            PAGE.into(),
         ]);
         let store = dir.path().join("client.json");
         let (bar, cx) = bar(cx, &server, &store);
@@ -538,13 +556,19 @@ pub(crate) mod tests {
         });
         let asked = served.join().unwrap();
         assert!(asked[1].contains(r#"{"token":"right"}"#));
-        assert!(asked[2].contains("auth_token=session"), "{}", asked[2]);
+        assert!(
+            asked[2]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer session"),
+            "{}",
+            asked[2]
+        );
     }
 
     #[gpui_kit::test]
     fn a_refusal_is_shown_and_can_be_tried_again(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (server, served) = kamio(vec!["507 Insufficient Storage", PAGE]);
+        let (server, served) = kamio(vec!["507 Insufficient Storage".into(), PAGE.into()]);
         let store = dir.path().join("client.json");
         std::fs::write(&store, format!(r#"{{"servers":{{"{server}":"session"}}}}"#)).unwrap();
         let (bar, cx) = bar(cx, &server, &store);

@@ -18,7 +18,7 @@ mod published;
 mod vault;
 
 pub use arrange::Moved;
-pub use chosen::{chosen_vault, settings_file};
+pub use chosen::{chosen_kamio_server, chosen_vault, settings_file};
 pub use error::{Error, Result};
 pub use inbox::{Format, INBOX, InboxItem, NewAsset, Provenance, page};
 pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution, search};

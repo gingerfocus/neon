@@ -1,6 +1,9 @@
 //! Neon's window: an inbox and a file tree on the left, a Markdown editor on the right.
 
+pub mod bookmarks;
+pub mod deep_link;
 mod document;
+pub mod kamio_view;
 pub mod library;
 pub mod look;
 pub mod pane;

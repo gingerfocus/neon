@@ -3,15 +3,17 @@
 use std::path::Path;
 
 use gpui_kit::{
-    App, ClipboardItem, Context, EventEmitter, FontWeight, Render, SharedString, Window,
+    App, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Render, SharedString, Window,
     component::{
         ActiveTheme as _, Selectable as _, Sizable as _,
         button::{Button, ButtonGroup, ButtonVariants as _},
+        input::{Input, InputState},
     },
     div,
     prelude::*,
     px,
 };
+use neon_kamio::Client;
 
 use crate::{look, settings::Appearance};
 
@@ -19,6 +21,11 @@ pub enum Action {
     /// The user chose how Neon looks. It is already shown.
     Appearance(Appearance),
     Browser(bool),
+    KamioServer(Option<String>),
+    KamioSignInBrowser,
+    KamioSignInToken(String),
+    KamioSignOut,
+    OpenKamio,
     Close,
 }
 
@@ -28,18 +35,78 @@ pub struct SettingsPage {
     /// The shell command that connects an agent.
     command: SharedString,
     copied: bool,
+    kamio_server_input: Entity<InputState>,
+    kamio_token_input: Entity<InputState>,
+    kamio_status: SharedString,
+    kamio_signed_in: bool,
+    kamio_problem: Option<SharedString>,
 }
 
 impl EventEmitter<Action> for SettingsPage {}
 
 impl SettingsPage {
-    pub fn new(appearance: Appearance, embedded: bool) -> Self {
+    pub fn new(
+        appearance: Appearance,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             embedded,
             appearance,
             command: mcp_command(std::env::current_exe().ok().as_deref()).into(),
             copied: false,
+            kamio_server_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(neon_kamio::SERVER)
+                    .default_value(neon_kamio::SERVER)
+            }),
+            kamio_token_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Kamio login token")
+            }),
+            kamio_status: "Not signed in.".into(),
+            kamio_signed_in: false,
+            kamio_problem: None,
         }
+    }
+
+    pub fn update_kamio(
+        &mut self,
+        client: Option<&Client>,
+        problem: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.kamio_problem = problem.map(SharedString::from);
+        let Some(client) = client else {
+            self.kamio_signed_in = false;
+            self.kamio_status = "Kamio session storage is unavailable.".into();
+            return cx.notify();
+        };
+        let server = client.server().to_string();
+        self.kamio_server_input
+            .update(cx, |s, cx| s.set_value(server, window, cx));
+        self.kamio_signed_in = client.signed_in();
+        self.kamio_status = if self.kamio_signed_in {
+            match client.session_meta() {
+                Some(meta) => {
+                    let who = meta
+                        .user
+                        .and_then(|u| u.email.or(u.name).or(Some(u.id)))
+                        .unwrap_or_else(|| "signed in".into());
+                    match meta.expires_at {
+                        Some(exp) => format!("Signed in as {who} (expires epoch {exp}).").into(),
+                        None => format!("Signed in as {who}.").into(),
+                    }
+                }
+                None => "Signed in.".into(),
+            }
+        } else {
+            "Not signed in.".into()
+        };
+        cx.notify();
     }
 
     /// Forgets what was copied on an earlier visit.
@@ -85,6 +152,111 @@ impl SettingsPage {
                 )
                 .child(div().text_color(theme.muted_foreground).child(shown)),
         )
+    }
+
+    fn kamio(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (danger, muted) = (theme.danger, theme.muted_foreground);
+        let (server_in, token_in) = (
+            self.kamio_server_input.clone(),
+            self.kamio_token_input.clone(),
+        );
+        let (save_in, reset_in, submit_token_in) =
+            (server_in.clone(), server_in.clone(), token_in.clone());
+
+        let mut body = section(
+            "Kamio",
+            "Connect to kamio.ink or a self-hosted Kamio server for publishing and Bookmarks.",
+            cx,
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(280.)).child(Input::new(&server_in).small()))
+                .child(
+                    Button::new("kamio-save-server")
+                        .small()
+                        .outline()
+                        .label("Save Server")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let raw = save_in.read(cx).value().trim().to_string();
+                            let next =
+                                (!raw.is_empty() && raw != neon_kamio::SERVER).then_some(raw);
+                            this.kamio_problem = None;
+                            cx.emit(Action::KamioServer(next));
+                        })),
+                )
+                .child(
+                    Button::new("kamio-reset-server")
+                        .small()
+                        .ghost()
+                        .label("Reset")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            reset_in
+                                .update(cx, |s, cx| s.set_value(neon_kamio::SERVER, window, cx));
+                            cx.emit(Action::KamioServer(None));
+                        })),
+                ),
+        )
+        .child(div().text_color(muted).child(self.kamio_status.clone()))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("kamio-signin-browser")
+                        .small()
+                        .primary()
+                        .label("Sign in with Browser")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::KamioSignInBrowser))),
+                )
+                .child(
+                    Button::new("kamio-open-tab")
+                        .small()
+                        .outline()
+                        .label("Open Kamio Tab")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::OpenKamio))),
+                )
+                .when(self.kamio_signed_in, |d| {
+                    d.child(
+                        Button::new("kamio-sign-out")
+                            .small()
+                            .ghost()
+                            .text_color(danger)
+                            .label("Sign Out")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::KamioSignOut))),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(280.)).child(Input::new(&token_in).small()))
+                .child(
+                    Button::new("kamio-signin-token")
+                        .small()
+                        .outline()
+                        .label("Use Login Token")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            let val = submit_token_in.read(cx).value().to_string();
+                            submit_token_in.update(cx, |s, cx| s.set_value("", window, cx));
+                            cx.emit(Action::KamioSignInToken(val));
+                        })),
+                ),
+        );
+
+        if let Some(problem) = &self.kamio_problem {
+            body = body.child(div().text_color(danger).child(problem.clone()));
+        }
+        body
     }
 
     fn agents(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -149,6 +321,7 @@ fn section(title: &'static str, about: &'static str, cx: &App) -> gpui_kit::Div 
 
 impl Render for SettingsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let kamio = self.kamio(cx);
         div()
             .id("settings-page")
             .size_full()
@@ -179,6 +352,7 @@ impl Render for SettingsPage {
                     ),
             )
             .child(self.theme(cx))
+            .child(kamio)
             .child(self.agents(cx))
             .child(
                 section("Browser", "Changes take effect after restarting Neon.", cx).child(
