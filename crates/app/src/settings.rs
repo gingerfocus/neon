@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 pub struct Settings {
     /// `None` when there is nowhere to keep them, as in tests.
     file: Option<PathBuf>,
+    pub embedded_at_launch: bool,
     values: Map<String, Value>,
 }
 
@@ -35,11 +36,15 @@ impl Settings {
     }
 
     fn read(file: PathBuf) -> Self {
-        let values = fs::read(&file)
+        let values: Map<String, Value> = fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         Self {
+            embedded_at_launch: values
+                .get("embedded_browser")
+                .and_then(Value::as_bool)
+                .unwrap_or_default(),
             file: Some(file),
             values,
         }
@@ -55,6 +60,16 @@ impl Settings {
 
     pub fn set_vim(&mut self, on: bool) -> io::Result<()> {
         self.set("vim", Value::Bool(on))
+    }
+
+    pub fn embedded_browser(&self) -> bool {
+        self.values
+            .get("embedded_browser")
+            .and_then(Value::as_bool)
+            .unwrap_or_default()
+    }
+    pub fn set_embedded_browser(&mut self, on: bool) -> io::Result<()> {
+        self.set("embedded_browser", on.into())
     }
 
     pub fn appearance(&self) -> Appearance {
@@ -167,6 +182,17 @@ mod tests {
         Settings::read(folder.join(FILE)).set_vim(true).unwrap();
         let text = fs::read_to_string(folder.join(FILE)).unwrap();
         assert!(text.contains("later") && text.contains("vim"), "{text}");
+    }
+
+    #[test]
+    fn browser_changes_wait_for_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let mut settings = Settings::read(file.clone());
+        settings.set_embedded_browser(true).unwrap();
+        assert!(settings.embedded_browser());
+        assert!(!settings.clone().embedded_at_launch);
+        assert!(Settings::read(file).embedded_at_launch);
     }
 
     #[test]
