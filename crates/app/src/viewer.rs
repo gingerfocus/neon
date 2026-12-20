@@ -8,6 +8,7 @@ use gpui_kit::{
     SharedString, Task, WeakEntity, Window, component::ActiveTheme as _, div, prelude::*,
 };
 use neon_kamio::Client;
+use neon_latex::Typesetter;
 use neon_vault::{Kind, NotePath, Revision, Stamp, Vault, page};
 
 use crate::{
@@ -35,8 +36,9 @@ pub struct Viewer {
     #[cfg(target_os = "macos")]
     view: Option<Entity<gpui_webview::WebView>>,
     problem: Option<SharedString>,
-    /// Typesets a Typst document off the main thread.
+    /// Typesets a Typst or LaTeX document off the main thread.
     typesetting: Task<()>,
+    latex: Typesetter,
     /// `None` for a document that Neon does not publish.
     bar: Option<Entity<PublishBar>>,
     /// The window to ask about quitting, since it may hold unsaved text.
@@ -84,6 +86,7 @@ impl Viewer {
             view: None,
             problem: None,
             typesetting: Task::ready(()),
+            latex: Typesetter::default(),
             main,
             embedded,
             focus: cx.focus_handle(),
@@ -162,10 +165,10 @@ impl Viewer {
         self.load(cx);
     }
 
-    /// Reads the file, and shows it once it is ready if it changed. A Typst document
+    /// Reads the file, and shows it once it is ready if it changed. One that is typeset
     /// may use other files, so it is typeset again whatever changed.
     fn load(&mut self, cx: &mut Context<Self>) {
-        if self.path.kind() != Kind::Typst {
+        if !self.path.is_typeset() {
             // Taken before the read, so a write in between is seen the next time.
             let stamp = self.vault.stamp(&self.path);
             if stamp.is_some() && stamp == self.stamp {
@@ -176,14 +179,26 @@ impl Viewer {
             return self.loaded(content, cx);
         }
         let (vault, path) = (self.vault.clone(), self.path.clone());
-        let typeset = cx
-            .background_executor()
-            .spawn(async move { neon_typst::page(&vault, &path) });
-        self.typesetting = cx.spawn(async move |this, cx| {
-            let page = typeset.await.map(|html| {
+        let typeset = if path.kind() == Kind::Latex {
+            if self.shown.is_none() && self.problem.is_none() {
+                // The first time takes a few seconds, or a minute if TeX fetches packages.
+                self.problem = Some("Typesetting…".into());
+            }
+            let run = self.latex.run(vault, path);
+            cx.background_executor().spawn(async move {
+                let pdf = run()?;
+                let revision = Revision::of_bytes(&pdf);
+                Ok((Content::Pdf(pdf.into()), revision))
+            })
+        } else {
+            cx.background_executor().spawn(async move {
+                let html = neon_typst::page(&vault, &path)?;
                 let revision = Revision::of(&html);
-                (Content::Html(html.into()), revision)
-            });
+                Ok((Content::Html(html.into()), revision))
+            })
+        };
+        self.typesetting = cx.spawn(async move |this, cx| {
+            let page = typeset.await;
             this.update(cx, |this, cx| this.loaded(page, cx)).ok();
         });
     }
@@ -206,7 +221,7 @@ impl Viewer {
     fn take(&mut self, content: Result<(Content, Revision), String>) -> bool {
         match content {
             Ok((_, revision)) if self.shown.as_ref() == Some(&revision) => {
-                // A mistake in a Typst document may be gone again.
+                // A mistake in a typeset document may be gone again.
                 self.problem.take().is_some()
             }
             Ok((content, revision)) => {
@@ -215,7 +230,7 @@ impl Viewer {
                 self.problem = None;
                 true
             }
-            Err(error) if self.path.kind() == Kind::Typst => {
+            Err(error) if self.path.is_typeset() => {
                 self.problem = Some(error.into());
                 true
             }

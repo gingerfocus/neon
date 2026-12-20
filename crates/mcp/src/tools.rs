@@ -91,7 +91,7 @@ pub fn definitions() -> Value {
              Typst is for \
              papers with equations, figures or citations; it is shown through Typst's HTML output, so \
              write headings, text, math, tables, figures and images, not page layout. It can use files \
-             in the vault by path, but no @preview packages. HTML is for pages that need graphics, charts or interaction; a page must be one \
+             in the vault by path, and @preview packages with their version. HTML is for pages that need graphics, charts or interaction; a page must be one \
              self-contained document, because it opens without network access: inline styles and \
              scripts, images as data: URLs, no external files. Write body as Markdown without front \
              matter, and do not repeat the title as a heading; a Typst document has its own title. For a page, write the whole HTML \

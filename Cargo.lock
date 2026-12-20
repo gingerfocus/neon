@@ -1270,6 +1270,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "codebook-tree-sitter-latex"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3ab764ede0961a43ee3121cd8a71dd01d355f836181ebf2ede04f4c24636ca0"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2238,6 +2248,16 @@ dependencies = [
  "libc",
  "thiserror 1.0.69",
  "winapi",
+]
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
@@ -5535,6 +5555,7 @@ dependencies = [
 name = "neon"
 version = "0.2.3"
 dependencies = [
+ "codebook-tree-sitter-latex",
  "futures-channel",
  "futures-util",
  "gpui-kit",
@@ -5542,6 +5563,7 @@ dependencies = [
  "gpui_platform",
  "lsp-types",
  "neon-kamio",
+ "neon-latex",
  "neon-typst",
  "neon-vault",
  "notify",
@@ -5570,6 +5592,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "neon-latex"
+version = "0.2.3"
+dependencies = [
+ "jiff 0.2.46",
+ "neon-vault",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "neon-mcp"
 version = "0.2.3"
 dependencies = [
@@ -5589,6 +5621,8 @@ dependencies = [
  "typst",
  "typst-assets",
  "typst-html",
+ "typst-kit",
+ "ureq",
 ]
 
 [[package]]
@@ -8666,6 +8700,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
+]
+
+[[package]]
 name = "target-features"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9317,6 +9362,29 @@ dependencies = [
  "typst-timing",
  "typst-utils",
  "unicode-math-class",
+]
+
+[[package]]
+name = "typst-kit"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27ee52e27dfab0da5ac3d19e7e43a21fbc7ff83af9301119468bae89fa857a8b"
+dependencies = [
+ "dirs 6.0.0",
+ "ecow",
+ "fastrand",
+ "flate2",
+ "once_cell",
+ "parking_lot",
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+ "tar",
+ "typst-library",
+ "typst-syntax",
+ "typst-timing",
+ "typst-utils",
+ "url",
 ]
 
 [[package]]
@@ -11284,6 +11352,16 @@ name = "x11rb-protocol"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
+
+[[package]]
+name = "xattr"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
+dependencies = [
+ "libc",
+ "rustix",
+]
 
 [[package]]
 name = "xcb"

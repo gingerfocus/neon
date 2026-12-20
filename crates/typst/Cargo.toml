@@ -17,6 +17,10 @@ neon-vault.workspace = true
 typst = "=0.15.1"
 typst-assets = { version = "=0.15.1", features = ["fonts"] }
 typst-html = "=0.15.1"
+# Finds packages where the `typst` command does, and fetches them as it does.
+typst-kit = { version = "=0.15.1", features = ["system-packages"] }
+# The system's TLS, so nothing more is built in.
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 
 [dev-dependencies]
 tempfile.workspace = true

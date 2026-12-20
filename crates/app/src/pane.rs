@@ -43,7 +43,7 @@ pub enum PaneEvent {
     Follow(NotePath),
     /// The user followed a link to a note that does not exist. Make it and open it.
     Create(NotePath),
-    /// Show this Typst document typeset.
+    /// Show this Typst or LaTeX document typeset.
     Preview(NotePath),
     /// The pane closed its note because the file is gone and the user let it go.
     Closed,
@@ -207,6 +207,7 @@ impl Pane {
         let language = match path.kind() {
             Kind::Markdown => "markdown",
             Kind::Typst => "typst",
+            Kind::Latex => "latex",
             _ => "text",
         };
         self.editor
@@ -1154,10 +1155,18 @@ mod tests {
 
     #[gpui_kit::test]
     fn changing_documents_switches_the_editor_grammar(cx: &mut TestAppContext) {
-        let fixture = setup(cx, &[("A.md", "# Title"), ("B.typ", "= Title")]);
+        let fixture = setup(
+            cx,
+            &[
+                ("A.md", "# Title"),
+                ("B.typ", "= Title"),
+                ("C.tex", "Title"),
+            ],
+        );
         for (path, language) in [
             ("A.md", "markdown"),
             ("B.typ", "typst"),
+            ("C.tex", "latex"),
             ("A.md", "markdown"),
         ] {
             assert!(fixture.open(cx, path));

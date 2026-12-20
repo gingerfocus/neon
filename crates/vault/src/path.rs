@@ -17,6 +17,8 @@ pub enum Kind {
     Html,
     /// A Typst document. Text, which Neon shows as a web page too.
     Typst,
+    /// A LaTeX document. Text, which Neon shows as a PDF too.
+    Latex,
     /// Not text: [`crate::Vault::read`] refuses it, [`crate::Vault::bytes`] does not.
     Pdf,
 }
@@ -31,6 +33,8 @@ impl Kind {
             Some(Self::Html)
         } else if name.ends_with(".typ") {
             Some(Self::Typst)
+        } else if name.ends_with(".tex") {
+            Some(Self::Latex)
         } else {
             let (_, ending) = name.rsplit_once('.')?;
             ending.eq_ignore_ascii_case("pdf").then_some(Self::Pdf)
@@ -55,6 +59,11 @@ impl NotePath {
 
     pub fn kind(&self) -> Kind {
         Kind::of(&self.0).expect("checked when the path was made")
+    }
+
+    /// Whether this is text that is typeset to be read: Typst or LaTeX.
+    pub fn is_typeset(&self) -> bool {
+        matches!(self.kind(), Kind::Typst | Kind::Latex)
     }
 
     /// Whether this is a web page.
@@ -202,9 +211,11 @@ mod tests {
     }
 
     #[test]
-    fn typst_and_pdf_files_are_documents_whatever_the_case_of_a_pdf() {
+    fn typst_latex_and_pdf_files_are_documents_whatever_the_case_of_a_pdf() {
         let paper = FolderPath::root().note("Paper.typ").unwrap();
         assert_eq!((paper.kind(), paper.name()), (Kind::Typst, "Paper.typ"));
+        let paper = FolderPath::root().note("Paper.tex").unwrap();
+        assert_eq!((paper.kind(), paper.name()), (Kind::Latex, "Paper.tex"));
         for name in ["Paper.pdf", "SCAN 12.PDF"] {
             let path = FolderPath::root().note(name).unwrap();
             assert_eq!((path.kind(), path.name()), (Kind::Pdf, name));

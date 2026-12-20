@@ -179,6 +179,7 @@ impl Vault {
             Kind::Markdown => Format::Markdown,
             Kind::Html => Format::Html,
             Kind::Typst => Format::Typst,
+            Kind::Latex => return Err(Error::NotAsset(path.clone())),
             Kind::Pdf => return Err(Error::NotUtf8(path.clone())),
         };
         let body = asset_body(format, body)?;
@@ -225,7 +226,8 @@ impl Vault {
             Kind::Markdown => Some(front_matter::FRONT),
             Kind::Html => Some(front_matter::HTML),
             Kind::Typst => Some(front_matter::TYPST),
-            Kind::Pdf => None,
+            // Agents do not publish LaTeX.
+            Kind::Latex | Kind::Pdf => None,
         };
         let provenance = match markers {
             None => None,
@@ -282,7 +284,7 @@ fn provenance_block<'a>(path: &NotePath, text: &'a str) -> Option<&'a str> {
         Kind::Markdown => front_matter::split(text).0,
         Kind::Html => front_matter::split_comment(text, front_matter::HTML).0,
         Kind::Typst => front_matter::split_comment(text, front_matter::TYPST).0,
-        Kind::Pdf => None,
+        Kind::Latex | Kind::Pdf => None,
     }
 }
 
@@ -423,9 +425,9 @@ fn link_target(text: &str) -> String {
     inner.split('|').next().unwrap_or("").trim().to_string()
 }
 
-/// `text` without a trailing `.md`, `.html` or `.typ`, ignoring case.
+/// `text` without a trailing `.md`, `.html`, `.typ` or `.tex`, ignoring case.
 fn strip_ending(text: &str) -> &str {
-    for ending in [".md", ".html", ".typ"] {
+    for ending in [".md", ".html", ".typ", ".tex"] {
         let Some(at) = text.len().checked_sub(ending.len()) else {
             continue;
         };
