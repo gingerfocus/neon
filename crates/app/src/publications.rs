@@ -11,7 +11,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use neon_kamio::{ACCOUNT_PAGE, Client, Error, Published};
+use neon_kamio::{Client, Error, Published};
 use neon_vault::{Address, InboxItem, NotePath, Publication, Revision, Vault, page};
 use std::{
     collections::{HashMap, HashSet},
@@ -113,7 +113,7 @@ impl Publications {
             client: if cfg!(test) {
                 None
             } else {
-                Client::from_environment()
+                Client::for_server(None)
             },
             local: Local::default(),
             loading: None,
@@ -376,7 +376,13 @@ impl Render for Publications {
                             .small()
                             .ghost()
                             .label("Get Token")
-                            .on_click(|_, _, cx| cx.open_url(ACCOUNT_PAGE)),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let url = this.client.as_ref().map_or_else(
+                                    || format!("{}/account", neon_kamio::SERVER),
+                                    Client::account_page,
+                                );
+                                cx.open_url(&url);
+                            })),
                     ),
             );
         }
@@ -540,12 +546,12 @@ mod tests {
         let vault = Vault::open(dir.path()).unwrap();
         let path = NotePath::new("Inbox/Report.html").unwrap();
         vault.create(&path, "<p>Report</p>").unwrap();
-        let empty = "200 OK\n\n[]";
+        let empty = "200 OK\n\n[]".to_string();
         let (server, served) = kamio(vec![
-            empty,
-            PAGE,
-            "200 OK\n\n[{\"filename\":\"abc.html\"}]",
-            "204 No Content",
+            empty.clone(),
+            PAGE.into(),
+            "200 OK\n\n[{\"filename\":\"abc.html\"}]".into(),
+            "204 No Content".into(),
             empty,
         ]);
         let store = dir.path().join("client.json");

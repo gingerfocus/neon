@@ -151,6 +151,12 @@ impl Viewer {
         }
     }
 
+    pub fn set_kamio(&self, client: Option<Client>, cx: &mut Context<Self>) {
+        if let Some(bar) = &self.bar {
+            bar.update(cx, |bar, cx| bar.set_client(client, cx));
+        }
+    }
+
     /// Shows the file again if it changed. One that is gone stays on screen.
     pub fn check_disk(&mut self, cx: &mut Context<Self>) {
         self.load(cx);

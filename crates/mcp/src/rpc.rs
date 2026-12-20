@@ -201,17 +201,14 @@ fn call_tool(vault: &Find, params: &Map<String, Value>) -> Result<Value, Failure
         Some(Value::Object(arguments)) => arguments,
         Some(_) => return Err(invalid_params("arguments must be an object")),
     };
-    let result = match name {
-        "kamio_status" | "kamio_links_list" | "kamio_links_add" | "kamio_links_delete" => {
-            return Ok(tools::call_kamio_only(name, arguments));
-        }
-        _ => {
-            let vault = match vault() {
-                Ok(vault) => vault,
-                Err(message) => return Ok(tools::failed(&message)),
-            };
-            tools::call(&vault, name, arguments)
-        }
+    let result = if crate::kamio::is_kamio_only(name) {
+        return Ok(tools::call_kamio_only(name, arguments));
+    } else {
+        let vault = match vault() {
+            Ok(vault) => vault,
+            Err(message) => return Ok(tools::failed(&message)),
+        };
+        tools::call(&vault, name, arguments)
     };
     result.ok_or_else(|| invalid_params(format!("Unknown tool: {name}")))
 }

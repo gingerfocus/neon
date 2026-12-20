@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{
     ClipboardItem, Context, Entity, EventEmitter, FontWeight, PromptLevel, Render, SharedString,
-    Window,
+    Subscription, Window,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -14,73 +14,67 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use neon_kamio::{Client, Error, FetchAll, LinkRow, Table};
+use neon_kamio::{Client, Error, LinkRow, Table};
 
 pub enum Action {
     Close,
     OpenKamio(String),
     SignInBrowser,
-    InsertLink { title: String, url: String },
 }
 
 pub struct Bookmarks {
     client: Option<Client>,
+    /// Incremented whenever the client changes so late replies are discarded.
+    generation: u64,
     tables: Vec<Table>,
-    etag: Option<String>,
     selected: Option<String>,
-    filter: Option<Entity<InputState>>,
+    filter: Entity<InputState>,
     filter_text: String,
-    new_table: Option<Entity<InputState>>,
-    new_url: Option<Entity<InputState>>,
-    new_title: Option<Entity<InputState>>,
-    token: Option<Entity<InputState>>,
+    new_table: Entity<InputState>,
+    new_url: Entity<InputState>,
+    new_title: Entity<InputState>,
     signed_out: bool,
     busy: Option<&'static str>,
     problem: Option<SharedString>,
-    _subs: Vec<gpui_kit::Subscription>,
+    _sub: Subscription,
 }
 
 impl EventEmitter<Action> for Bookmarks {}
 
 impl Bookmarks {
-    pub fn new(client: Option<Client>) -> Self {
-        let cached = client.as_ref().and_then(Client::load_links_cache);
-        let (tables, etag) = match cached {
-            Some(c) => (c.tables, c.etag),
-            None => (Vec::new(), None),
-        };
-        let selected = tables.first().map(|t| t.meta.id.clone());
+    pub fn new(client: Option<Client>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter links…"));
+        let _sub = cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter_text = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
         Self {
             client,
-            tables,
-            etag,
-            selected,
-            filter: None,
+            generation: 0,
+            tables: Vec::new(),
+            selected: None,
+            filter,
             filter_text: String::new(),
-            new_table: None,
-            new_url: None,
-            new_title: None,
-            token: None,
+            new_table: cx.new(|cx| InputState::new(window, cx).placeholder("New list name")),
+            new_url: cx.new(|cx| InputState::new(window, cx).placeholder("https://…")),
+            new_title: cx.new(|cx| InputState::new(window, cx).placeholder("Title (optional)")),
             signed_out: false,
             busy: None,
             problem: None,
-            _subs: Vec::new(),
+            _sub,
         }
     }
 
     pub fn set_client(&mut self, client: Option<Client>, cx: &mut Context<Self>) {
         self.client = client;
-        self.etag = None;
+        self.generation += 1;
+        self.busy = None;
+        self.tables.clear();
+        self.selected = None;
         self.signed_out = false;
         self.problem = None;
-        if let Some(c) = self.client.as_ref().and_then(Client::load_links_cache) {
-            self.tables = c.tables;
-            self.etag = c.etag;
-            self.selected = self.tables.first().map(|t| t.meta.id.clone());
-        } else {
-            self.tables.clear();
-            self.selected = None;
-        }
         cx.notify();
     }
 
@@ -91,28 +85,27 @@ impl Bookmarks {
         }
     }
 
-    fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.filter.is_some() {
-            return;
-        }
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter links…"));
-        let sub = cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.filter_text = input.read(cx).value().to_string();
-                cx.notify();
-            }
-        });
-        let new_table = cx.new(|cx| InputState::new(window, cx).placeholder("New list name"));
-        let new_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://…"));
-        let new_title = cx.new(|cx| InputState::new(window, cx).placeholder("Title (optional)"));
-        self.filter = Some(filter);
-        self.new_table = Some(new_table);
-        self.new_url = Some(new_url);
-        self.new_title = Some(new_title);
-        self._subs.push(sub);
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            "Refreshing…",
+            |client| client.links_all(),
+            |this, tables, _, _| {
+                this.tables = tables;
+                this.keep_valid_selection();
+            },
+            window,
+            cx,
+        );
     }
 
-    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run<T: Send + 'static>(
+        &mut self,
+        label: &'static str,
+        ask: impl FnOnce(&Client) -> Result<T, Error> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             return;
         }
@@ -120,91 +113,24 @@ impl Bookmarks {
             self.problem = Some("Kamio session storage is unavailable.".into());
             return cx.notify();
         };
-        let etag = self.etag.clone();
-        self.busy = Some("Refreshing…");
+        let generation = self.generation;
+        self.busy = Some(label);
         self.problem = None;
         cx.notify();
-        let job = cx
-            .background_executor()
-            .spawn(async move { client.links_all(etag.as_deref()) });
-        cx.spawn_in(window, async move |this, cx| {
-            let outcome = job.await;
-            this.update_in(cx, |this, window, cx| {
-                this.busy = None;
-                match outcome {
-                    Ok(FetchAll::NotModified) => {
-                        this.signed_out = false;
-                        this.token = None;
-                    }
-                    Ok(FetchAll::Updated { tables, etag }) => {
-                        this.signed_out = false;
-                        this.token = None;
-                        if let Some(c) = &this.client {
-                            let _ = c.save_links_cache(&tables, etag.as_deref());
-                        }
-                        this.etag = etag;
-                        this.tables = tables;
-                        this.keep_valid_selection();
-                    }
-                    Err(Error::SignedOut) => {
-                        this.signed_out = true;
-                        this.ensure_token_input(window, cx);
-                    }
-                    Err(error) => {
-                        this.problem = Some(error.to_string().into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn keep_valid_selection(&mut self) {
-        if let Some(sel) = &self.selected
-            && self.tables.iter().any(|t| &t.meta.id == sel)
-        {
-            return;
-        }
-        self.selected = self.tables.first().map(|t| t.meta.id.clone());
-    }
-
-    fn ensure_token_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.token.is_none() {
-            self.token = Some(cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("Kamio login token")
-            }));
-        }
-    }
-
-    fn sign_in_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(token_input) = self.token.clone() else {
-            return;
-        };
-        let value = token_input.read(cx).value().to_string();
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.busy = Some("Signing in…");
-        self.problem = None;
-        cx.notify();
-        let job = cx
-            .background_executor()
-            .spawn(async move { client.sign_in(&value) });
+        let job = cx.background_executor().spawn(async move { ask(&client) });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 this.busy = None;
                 match result {
-                    Ok(_) => {
+                    Ok(value) => {
                         this.signed_out = false;
-                        this.token = None;
-                        this.etag = None;
-                        this.refresh(window, cx);
+                        done(this, value, window, cx);
                     }
+                    Err(Error::SignedOut) => this.signed_out = true,
                     Err(err) => this.problem = Some(err.to_string().into()),
                 }
                 cx.notify();
@@ -215,44 +141,22 @@ impl Bookmarks {
     }
 
     fn create_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.new_table.clone() else {
-            return;
-        };
-        let name = input.read(cx).value().trim().to_string();
-        if name.is_empty() || self.busy.is_some() {
+        let name = self.new_table.read(cx).value().trim().to_string();
+        if name.is_empty() {
             return;
         }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.busy = Some("Creating…");
-        self.problem = None;
-        cx.notify();
-        let job = cx
-            .background_executor()
-            .spawn(async move { client.links_create_table(&name) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = job.await;
-            this.update_in(cx, |this, window, cx| {
-                this.busy = None;
-                match result {
-                    Ok(summary) => {
-                        input.update(cx, |state, cx| state.set_value("", window, cx));
-                        this.selected = Some(summary.id.clone());
-                        this.etag = None;
-                        this.tables.push(Table {
-                            meta: summary,
-                            rows: Vec::new(),
-                        });
-                        this.refresh(window, cx);
-                    }
-                    Err(err) => this.problem = Some(err.to_string().into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let input = self.new_table.clone();
+        self.run(
+            "Creating…",
+            move |client| client.links_create_table(&name),
+            move |this, table, window, cx| {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                this.selected = Some(table.id.clone());
+                this.tables.push(table);
+            },
+            window,
+            cx,
+        );
     }
 
     fn delete_table(
@@ -273,37 +177,18 @@ impl Bookmarks {
             if answer.await != Ok(1) {
                 return;
             }
-            this.update_in(cx, |this, _, cx| {
-                let Some(client) = this.client.clone() else {
-                    return;
-                };
-                this.busy = Some("Deleting…");
-                this.problem = None;
-                cx.notify();
+            this.update_in(cx, |this, window, cx| {
                 let table_id = id.clone();
-                let job = cx
-                    .background_executor()
-                    .spawn(async move { client.links_delete_table(&table_id, revision) });
-                cx.spawn(async move |this, cx| {
-                    let result = job.await;
-                    this.update(cx, |this, cx| {
-                        this.busy = None;
-                        match result {
-                            Ok(()) => {
-                                this.tables.retain(|t| t.meta.id != id);
-                                this.etag = None;
-                                this.keep_valid_selection();
-                                if let Some(c) = &this.client {
-                                    let _ = c.save_links_cache(&this.tables, None);
-                                }
-                            }
-                            Err(err) => this.problem = Some(err.to_string().into()),
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
+                this.run(
+                    "Deleting…",
+                    move |client| client.links_delete_table(&table_id, revision),
+                    move |this, (), _, _| {
+                        this.tables.retain(|t| t.id != id);
+                        this.keep_valid_selection();
+                    },
+                    window,
+                    cx,
+                );
             })
             .ok();
         })
@@ -311,115 +196,87 @@ impl Bookmarks {
     }
 
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(url_input) = self.new_url.clone() else {
-            return;
-        };
-        let Some(title_input) = self.new_title.clone() else {
-            return;
-        };
-        let url = url_input.read(cx).value().trim().to_string();
-        if url.is_empty() || self.busy.is_some() {
+        let url = self.new_url.read(cx).value().trim().to_string();
+        if url.is_empty() {
             return;
         }
-        let title_raw = title_input.read(cx).value().trim().to_string();
-        let title = if title_raw.is_empty() {
-            url.clone()
-        } else {
-            title_raw
-        };
-        let Some(table) = self.active_table() else {
+        let Some(table_id) = self.selected.clone() else {
             return;
         };
-        let (table_id, rev) = (table.meta.id.clone(), table.meta.revision);
-        let Some(client) = self.client.clone() else {
-            return;
-        };
+        let title_raw = self.new_title.read(cx).value().trim().to_string();
         let row = LinkRow {
-            title,
+            title: if title_raw.is_empty() {
+                url.clone()
+            } else {
+                title_raw
+            },
             target: url,
             created: now_ms(),
             ..LinkRow::default()
         };
-        self.busy = Some("Adding…");
-        self.problem = None;
-        cx.notify();
-        let job = cx
-            .background_executor()
-            .spawn(async move { client.links_add_row(&table_id, &row, Some(rev), true) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = job.await;
-            this.update_in(cx, |this, window, cx| {
-                this.busy = None;
-                match result {
-                    Ok(updated) => {
-                        url_input.update(cx, |state, cx| state.set_value("", window, cx));
-                        title_input.update(cx, |state, cx| state.set_value("", window, cx));
-                        this.replace_table(updated);
-                    }
-                    Err(err) => this.problem = Some(err.to_string().into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let (url_in, title_in) = (self.new_url.clone(), self.new_title.clone());
+        self.run(
+            "Adding…",
+            move |client| client.links_add_row(&table_id, &row, true),
+            move |this, updated, window, cx| {
+                url_in.update(cx, |s, cx| s.set_value("", window, cx));
+                title_in.update(cx, |s, cx| s.set_value("", window, cx));
+                this.replace_table(updated);
+            },
+            window,
+            cx,
+        );
     }
 
     fn delete_row(
         &mut self,
         table_id: String,
-        revision: i64,
         row: LinkRow,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        let created = (row.created > 0).then_some(row.created);
+        self.run(
+            "Removing…",
+            move |client| client.links_delete_row(&table_id, &row.target, created),
+            |this, updated, _, _| this.replace_table(updated),
+            window,
+            cx,
+        );
+    }
+
+    fn keep_valid_selection(&mut self) {
+        if self
+            .selected
+            .as_deref()
+            .is_some_and(|sel| self.tables.iter().any(|t| t.id == sel))
+        {
             return;
         }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.busy = Some("Removing…");
-        self.problem = None;
-        cx.notify();
-        let created = (row.created > 0).then_some(row.created);
-        let job = cx.background_executor().spawn(async move {
-            client.links_delete_row(&table_id, &row.target, created, Some(revision))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            this.update(cx, |this, cx| {
-                this.busy = None;
-                match result {
-                    Ok(updated) => this.replace_table(updated),
-                    Err(err) => this.problem = Some(err.to_string().into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.selected = self.tables.first().map(|t| t.id.clone());
     }
 
     fn replace_table(&mut self, updated: Table) {
-        if let Some(slot) = self
-            .tables
-            .iter_mut()
-            .find(|t| t.meta.id == updated.meta.id)
-        {
+        if let Some(slot) = self.tables.iter_mut().find(|t| t.id == updated.id) {
             *slot = updated;
         } else {
             self.tables.push(updated);
-        }
-        self.etag = None;
-        if let Some(c) = &self.client {
-            let _ = c.save_links_cache(&self.tables, None);
         }
     }
 
     fn active_table(&self) -> Option<&Table> {
         let id = self.selected.as_deref()?;
-        self.tables.iter().find(|t| t.meta.id == id)
+        self.tables.iter().find(|t| t.id == id)
     }
+}
+
+fn web_url(server: Option<&str>, row: &LinkRow) -> Option<String> {
+    let candidate = row
+        .public_path
+        .as_deref()
+        .and_then(|p| server.map(|s| format!("{s}{p}")))
+        .unwrap_or_else(|| row.target.clone());
+    (candidate.starts_with("https://") || candidate.starts_with("http://")).then_some(candidate)
 }
 
 fn now_ms() -> i64 {
@@ -429,8 +286,7 @@ fn now_ms() -> i64 {
 }
 
 impl Render for Bookmarks {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_inputs(window, cx);
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted, danger, accent) = (
             theme.border,
@@ -439,51 +295,7 @@ impl Render for Bookmarks {
             theme.sidebar_accent,
         );
         let busy = self.busy.is_some();
-
-        let header = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .py_3()
-            .px_5()
-            .border_b_1()
-            .border_color(border)
-            .child(
-                div()
-                    .flex_1()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Bookmarks"),
-            )
-            .child(
-                Button::new("bookmarks-open-kamio")
-                    .small()
-                    .ghost()
-                    .label("Open in Kamio")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let path = this
-                            .selected
-                            .as_deref()
-                            .map_or_else(|| "/links".into(), |id| format!("/links?table={id}"));
-                        cx.emit(Action::OpenKamio(path));
-                    })),
-            )
-            .child(
-                Button::new("bookmarks-refresh")
-                    .small()
-                    .outline()
-                    .disabled(busy)
-                    .label(self.busy.unwrap_or("Refresh"))
-                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
-            )
-            .child(
-                Button::new("bookmarks-done")
-                    .small()
-                    .ghost()
-                    .label("Done")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::Close))),
-            );
+        let server = self.client.as_ref().map(|c| c.server());
 
         let mut root = div()
             .id("bookmarks-page")
@@ -491,7 +303,52 @@ impl Render for Bookmarks {
             .flex()
             .flex_col()
             .text_sm()
-            .child(header);
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_3()
+                    .px_5()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Bookmarks"),
+                    )
+                    .child(
+                        Button::new("bookmarks-open-kamio")
+                            .small()
+                            .ghost()
+                            .label("Open in Kamio")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let path = this.selected.as_deref().map_or_else(
+                                    || "/links".into(),
+                                    |id| format!("/links?table={id}"),
+                                );
+                                cx.emit(Action::OpenKamio(path));
+                            })),
+                    )
+                    .child(
+                        Button::new("bookmarks-refresh")
+                            .small()
+                            .outline()
+                            .disabled(busy)
+                            .label(self.busy.unwrap_or("Refresh"))
+                            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                    )
+                    .child(
+                        Button::new("bookmarks-done")
+                            .small()
+                            .ghost()
+                            .label("Done")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::Close))),
+                    ),
+            );
 
         if let Some(problem) = &self.problem {
             root = root.child(
@@ -502,42 +359,26 @@ impl Render for Bookmarks {
                     .child(problem.clone()),
             );
         }
-
         if self.signed_out {
-            let mut auth_bar = div()
-                .px_5()
-                .py_3()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    Button::new("bookmarks-signin-browser")
-                        .small()
-                        .primary()
-                        .label("Sign in with Browser")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::SignInBrowser))),
-                );
-            if let Some(token) = &self.token {
-                auth_bar = auth_bar
-                    .child(div().w(px(220.)).child(Input::new(token).small()))
+            root = root.child(
+                div()
+                    .px_5()
+                    .py_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(border)
                     .child(
-                        Button::new("bookmarks-signin-token")
+                        Button::new("bookmarks-signin-browser")
                             .small()
-                            .outline()
-                            .disabled(busy)
-                            .label("Use Token")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.sign_in_token(window, cx)),
-                            ),
-                    );
-            }
-            root = root.child(auth_bar);
+                            .primary()
+                            .label("Sign in with Browser")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::SignInBrowser))),
+                    ),
+            );
         }
 
-        // Left pane: list of tables
         let mut left = div()
             .id("bookmarks-tables")
             .w(px(230.))
@@ -549,15 +390,19 @@ impl Render for Bookmarks {
             .p_3()
             .flex()
             .flex_col()
-            .gap_1();
-        if let Some(input) = &self.new_table {
-            left = left.child(
+            .gap_1()
+            .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
                     .pb_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.new_table).small()),
+                    )
                     .child(
                         Button::new("bookmarks-create-table")
                             .xsmall()
@@ -569,20 +414,18 @@ impl Render for Bookmarks {
                             ),
                     ),
             );
-        }
         if self.tables.is_empty() {
             left = left.child(
                 div()
                     .py_2()
                     .text_xs()
                     .text_color(muted)
-                    .child("No bookmark lists yet."),
+                    .child("No lists yet."),
             );
         }
         for table in &self.tables {
-            let id = table.meta.id.clone();
+            let id = table.id.clone();
             let active = self.selected.as_deref() == Some(id.as_str());
-            let label = format!("{} ({})", table.meta.name, table.rows.len());
             left = left.child(
                 div()
                     .id(SharedString::from(format!("table:{id}")))
@@ -593,7 +436,7 @@ impl Render for Bookmarks {
                     .when(active, |d| d.bg(accent))
                     .hover(|s| s.bg(accent))
                     .truncate()
-                    .child(label)
+                    .child(format!("{} ({})", table.name, table.rows.len()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = Some(id.clone());
                         cx.notify();
@@ -601,7 +444,6 @@ impl Render for Bookmarks {
             );
         }
 
-        // Right pane: active table rows
         let mut right = div()
             .id("bookmarks-rows")
             .flex_1()
@@ -614,33 +456,32 @@ impl Render for Bookmarks {
             .gap_3();
 
         if let Some(table) = self.active_table().cloned() {
-            let table_id = table.meta.id.clone();
-            let rev = table.meta.revision;
-            right = right.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{} · rev {}", table.meta.name, rev)),
-                    )
-                    .child(
-                        Button::new("bookmarks-delete-table")
-                            .xsmall()
-                            .ghost()
-                            .text_color(danger)
-                            .disabled(busy)
-                            .label("Delete List")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.delete_table(table_id.clone(), rev, window, cx);
-                            })),
-                    ),
-            );
-            if let (Some(url_in), Some(title_in)) = (&self.new_url, &self.new_title) {
-                right = right.child(
+            let (table_id, rev) = (table.id.clone(), table.revision);
+            right = right
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(table.name.clone()),
+                        )
+                        .child(
+                            Button::new("bookmarks-delete-table")
+                                .xsmall()
+                                .ghost()
+                                .text_color(danger)
+                                .disabled(busy)
+                                .label("Delete List")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.delete_table(table_id.clone(), rev, window, cx);
+                                })),
+                        ),
+                )
+                .child(
                     div()
                         .flex()
                         .flex_wrap()
@@ -650,9 +491,9 @@ impl Render for Bookmarks {
                             div()
                                 .flex_1()
                                 .min_w(px(180.))
-                                .child(Input::new(url_in).small()),
+                                .child(Input::new(&self.new_url).small()),
                         )
-                        .child(div().w(px(160.)).child(Input::new(title_in).small()))
+                        .child(div().w(px(160.)).child(Input::new(&self.new_title).small()))
                         .child(
                             Button::new("bookmarks-add-row")
                                 .small()
@@ -663,21 +504,18 @@ impl Render for Bookmarks {
                                     cx.listener(|this, _, window, cx| this.add_row(window, cx)),
                                 ),
                         ),
-                );
-            }
-            if let Some(filter) = &self.filter {
-                right = right.child(Input::new(filter).small());
-            }
+                )
+                .child(Input::new(&self.filter).small());
+
             let needle = self.filter_text.trim().to_ascii_lowercase();
             let matching: Vec<&LinkRow> = table
                 .rows
                 .iter()
-                .filter(|row| {
+                .filter(|r| {
                     needle.is_empty()
-                        || row.title.to_ascii_lowercase().contains(&needle)
-                        || row.target.to_ascii_lowercase().contains(&needle)
-                        || row
-                            .tags
+                        || r.title.to_ascii_lowercase().contains(&needle)
+                        || r.target.to_ascii_lowercase().contains(&needle)
+                        || r.tags
                             .iter()
                             .any(|t| t.to_ascii_lowercase().contains(&needle))
                 })
@@ -696,16 +534,9 @@ impl Render for Bookmarks {
                 } else {
                     row.title.clone()
                 };
-                let open_target = row
-                    .public_path
-                    .as_deref()
-                    .and_then(|p| self.client.as_ref().map(|c| format!("{}{p}", c.server())))
-                    .unwrap_or_else(|| row.target.clone());
-                let copy_target = open_target.clone();
-                let insert_title = title.clone();
-                let insert_url = open_target.clone();
-                let del_row = row.clone();
-                let del_table = table.meta.id.clone();
+                let safe_url = web_url(server, row);
+                let copy_target = safe_url.clone().unwrap_or_else(|| row.target.clone());
+                let (del_table, del_row) = (table.id.clone(), row.clone());
                 let meta_line = if row.tags.is_empty() {
                     row.target.clone()
                 } else {
@@ -733,25 +564,15 @@ impl Render for Bookmarks {
                                         .child(meta_line),
                                 ),
                         )
-                        .child(
-                            Button::new(format!("bm-open:{idx}"))
-                                .xsmall()
-                                .ghost()
-                                .label("Open")
-                                .on_click(move |_, _, cx| cx.open_url(&open_target)),
-                        )
-                        .child(
-                            Button::new(format!("bm-insert:{idx}"))
-                                .xsmall()
-                                .ghost()
-                                .label("Insert")
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(Action::InsertLink {
-                                        title: insert_title.clone(),
-                                        url: insert_url.clone(),
-                                    });
-                                })),
-                        )
+                        .when_some(safe_url, |d, url| {
+                            d.child(
+                                Button::new(format!("bm-open:{idx}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Open")
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            )
+                        })
                         .child(
                             Button::new(format!("bm-copy:{idx}"))
                                 .xsmall()
@@ -770,8 +591,8 @@ impl Render for Bookmarks {
                                 .text_color(danger)
                                 .disabled(busy)
                                 .label("Delete")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_row(del_table.clone(), rev, del_row.clone(), cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.delete_row(del_table.clone(), del_row.clone(), window, cx);
                                 })),
                         ),
                 );

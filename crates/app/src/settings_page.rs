@@ -35,9 +35,8 @@ pub struct SettingsPage {
     /// The shell command that connects an agent.
     command: SharedString,
     copied: bool,
-    kamio_server_text: String,
-    kamio_server_input: Option<Entity<InputState>>,
-    kamio_token_input: Option<Entity<InputState>>,
+    kamio_server_input: Entity<InputState>,
+    kamio_token_input: Entity<InputState>,
     kamio_status: SharedString,
     kamio_signed_in: bool,
     kamio_problem: Option<SharedString>,
@@ -46,15 +45,27 @@ pub struct SettingsPage {
 impl EventEmitter<Action> for SettingsPage {}
 
 impl SettingsPage {
-    pub fn new(appearance: Appearance, embedded: bool) -> Self {
+    pub fn new(
+        appearance: Appearance,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             embedded,
             appearance,
             command: mcp_command(std::env::current_exe().ok().as_deref()).into(),
             copied: false,
-            kamio_server_text: neon_kamio::SERVER.to_string(),
-            kamio_server_input: None,
-            kamio_token_input: None,
+            kamio_server_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(neon_kamio::SERVER)
+                    .default_value(neon_kamio::SERVER)
+            }),
+            kamio_token_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Kamio login token")
+            }),
             kamio_status: "Not signed in.".into(),
             kamio_signed_in: false,
             kamio_problem: None,
@@ -65,6 +76,7 @@ impl SettingsPage {
         &mut self,
         client: Option<&Client>,
         problem: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.kamio_problem = problem.map(SharedString::from);
@@ -73,7 +85,9 @@ impl SettingsPage {
             self.kamio_status = "Kamio session storage is unavailable.".into();
             return cx.notify();
         };
-        self.kamio_server_text = client.server().to_string();
+        let server = client.server().to_string();
+        self.kamio_server_input
+            .update(cx, |s, cx| s.set_value(server, window, cx));
         self.kamio_signed_in = client.signed_in();
         self.kamio_status = if self.kamio_signed_in {
             match client.session_meta() {
@@ -140,33 +154,15 @@ impl SettingsPage {
         )
     }
 
-    fn ensure_kamio_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kamio_server_input.is_none() {
-            let initial = self.kamio_server_text.clone();
-            self.kamio_server_input = Some(cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(neon_kamio::SERVER)
-                    .default_value(initial)
-            }));
-        }
-        if self.kamio_token_input.is_none() {
-            self.kamio_token_input = Some(cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("Kamio login token")
-            }));
-        }
-    }
-
-    fn kamio(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        self.ensure_kamio_inputs(window, cx);
+    fn kamio(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (danger, muted) = (theme.danger, theme.muted_foreground);
-        let server_in = self.kamio_server_input.clone().unwrap();
-        let token_in = self.kamio_token_input.clone().unwrap();
-        let save_in = server_in.clone();
-        let reset_in = server_in.clone();
-        let submit_token_in = token_in.clone();
+        let (server_in, token_in) = (
+            self.kamio_server_input.clone(),
+            self.kamio_token_input.clone(),
+        );
+        let (save_in, reset_in, submit_token_in) =
+            (server_in.clone(), server_in.clone(), token_in.clone());
 
         let mut body = section(
             "Kamio",
@@ -324,8 +320,8 @@ fn section(title: &'static str, about: &'static str, cx: &App) -> gpui_kit::Div 
 }
 
 impl Render for SettingsPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let kamio = self.kamio(window, cx);
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let kamio = self.kamio(cx);
         div()
             .id("settings-page")
             .size_full()

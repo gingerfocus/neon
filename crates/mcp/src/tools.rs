@@ -43,7 +43,7 @@ pub fn definitions() -> Value {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Most results to return."},
             }),
             &["query"],
-            annotations(true, false, true),
+            local_annotations(true, false, true),
         ),
         tool(
             "read",
@@ -56,7 +56,7 @@ pub fn definitions() -> Value {
                 "note": {"type": "string", "description": "The note's name or path, such as [[Orbits]] or Work/Orbits/Notes.md."},
             }),
             &["note"],
-            annotations(true, false, true),
+            local_annotations(true, false, true),
         ),
         tool(
             "links",
@@ -68,7 +68,7 @@ pub fn definitions() -> Value {
                 "note": {"type": "string", "description": "The note's name or path."},
             }),
             &["note"],
-            annotations(true, false, true),
+            local_annotations(true, false, true),
         ),
         tool(
             "list",
@@ -81,7 +81,7 @@ pub fn definitions() -> Value {
                 "folder": {"type": "string", "description": "A folder such as Inbox or Work/Orbits. Leave it out for the overview."},
             }),
             &[],
-            annotations(true, false, true),
+            local_annotations(true, false, true),
         ),
         tool(
             "publish",
@@ -106,7 +106,7 @@ pub fn definitions() -> Value {
                 "format": {"type": "string", "enum": ["markdown", "typst", "html"], "default": "markdown", "description": "markdown (the normal choice), typst for a paper, or html for a self-contained page."},
             }),
             &["title", "body", "agent"],
-            annotations(false, false, false),
+            local_annotations(false, false, false),
         ),
         tool(
             "update",
@@ -122,14 +122,14 @@ pub fn definitions() -> Value {
                 "body": {"type": "string", "description": "The whole new body, in the format it was published in, without front matter or a title heading."},
             }),
             &["note", "revision", "body"],
-            annotations(false, true, false),
+            local_annotations(false, true, false),
         ),
     ];
     all.extend(crate::kamio::definitions());
     Value::Array(all)
 }
 
-fn tool(
+pub(crate) fn tool(
     name: &str,
     title: &str,
     description: &str,
@@ -151,32 +151,36 @@ fn tool(
     })
 }
 
-fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
+pub(crate) fn annotations(
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> Value {
     json!({
         "readOnlyHint": read_only,
         "destructiveHint": destructive,
         "idempotentHint": idempotent,
-        "openWorldHint": false,
+        "openWorldHint": open_world,
     })
+}
+
+fn local_annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
+    annotations(read_only, destructive, idempotent, false)
 }
 
 /// Runs a tool that does not require an open vault.
 pub fn call_kamio_only(name: &str, arguments: &Arguments) -> Value {
-    let outcome = match crate::kamio::default_client() {
-        Ok(client) => match name {
-            "kamio_status" => crate::kamio::status(&client, arguments),
-            "kamio_links_list" => crate::kamio::links_list(&client, arguments),
-            "kamio_links_add" => crate::kamio::links_add(&client, arguments),
-            "kamio_links_delete" => crate::kamio::links_delete(&client, arguments),
-            _ => Err(Failed(format!("Unknown tool: {name}"))),
-        },
-        Err(err) => Err(err),
-    };
-    to_result(outcome)
+    to_result(
+        crate::kamio::default_client().and_then(|c| crate::kamio::call_only(&c, name, arguments)),
+    )
 }
 
 /// Runs a tool. `None` when no tool has that name.
 pub fn call(vault: &Vault, name: &str, arguments: &Arguments) -> Option<Value> {
+    if crate::kamio::is_kamio_only(name) {
+        return Some(call_kamio_only(name, arguments));
+    }
     let outcome = match name {
         "search" => search(vault, arguments),
         "read" => read(vault, arguments),
@@ -186,9 +190,6 @@ pub fn call(vault: &Vault, name: &str, arguments: &Arguments) -> Option<Value> {
         "update" => update(vault, arguments),
         "kamio_publish_page" => crate::kamio::default_client()
             .and_then(|client| crate::kamio::publish_page(vault, &client, arguments)),
-        "kamio_status" | "kamio_links_list" | "kamio_links_add" | "kamio_links_delete" => {
-            return Some(call_kamio_only(name, arguments));
-        }
         _ => return None,
     };
     Some(to_result(outcome))

@@ -5,7 +5,7 @@
 //! - `neon://links` or `neon://links?table=<id>`
 //! - `neon://publications`
 //! - `neon://open?path=<vault-rel-path>` or `neon://open?url=<kamio-blob-url>`
-//! - `neon://settings` or `neon://settings?section=kamio`
+//! - `neon://settings`
 
 use percent_encoding::percent_decode_str;
 
@@ -22,22 +22,19 @@ pub enum DeepLink {
     Publications,
     OpenPath(String),
     OpenUrl(String),
-    Settings {
-        section: Option<String>,
-    },
+    Settings,
 }
 
 pub fn parse(raw: &str) -> Option<DeepLink> {
     let rest = raw.trim().strip_prefix("neon://")?;
     let (route, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let route = route.trim_matches('/');
     let params: Vec<(String, String)> = query
         .split('&')
         .filter_map(|pair| {
-            if pair.is_empty() {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k.is_empty() {
                 return None;
             }
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let decoded = percent_decode_str(&v.replace('+', "%20"))
                 .decode_utf8()
                 .ok()?
@@ -51,36 +48,30 @@ pub fn parse(raw: &str) -> Option<DeepLink> {
             .find_map(|(k, v)| (k == name && !v.is_empty()).then(|| v.clone()))
     };
 
-    match route {
+    match route.trim_matches('/') {
         "auth/callback" => {
             let state = param("state")?;
-            let code = param("code");
-            let error = param("error");
-            if code.is_none() && error.is_none() {
-                return None;
-            }
-            Some(DeepLink::AuthCallback { state, code, error })
+            let (code, error) = (param("code"), param("error"));
+            (code.is_some() || error.is_some()).then_some(DeepLink::AuthCallback {
+                state,
+                code,
+                error,
+            })
         }
         "links" => Some(DeepLink::Links {
             table: param("table"),
         }),
         "publications" => Some(DeepLink::Publications),
-        "open" => {
-            if let Some(path) = param("path") {
-                Some(DeepLink::OpenPath(path))
-            } else {
-                param("url")
-                    .filter(|u| {
-                        u.starts_with("https://")
-                            || u.starts_with("http://127.0.0.1:")
-                            || u.starts_with("http://localhost:")
-                    })
-                    .map(DeepLink::OpenUrl)
-            }
-        }
-        "settings" => Some(DeepLink::Settings {
-            section: param("section"),
+        "open" => param("path").map(DeepLink::OpenPath).or_else(|| {
+            param("url")
+                .filter(|u| {
+                    u.starts_with("https://")
+                        || u.starts_with("http://127.0.0.1:")
+                        || u.starts_with("http://localhost:")
+                })
+                .map(DeepLink::OpenUrl)
         }),
+        "settings" => Some(DeepLink::Settings),
         _ => None,
     }
 }
@@ -125,9 +116,7 @@ mod tests {
         );
         assert_eq!(
             parse("neon://settings?section=kamio"),
-            Some(DeepLink::Settings {
-                section: Some("kamio".into()),
-            })
+            Some(DeepLink::Settings)
         );
         assert_eq!(parse("https://kamio.ink/links"), None);
         assert_eq!(parse("neon://auth/callback?code=only"), None);

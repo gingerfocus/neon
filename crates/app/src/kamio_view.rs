@@ -1,7 +1,7 @@
 //! Live session-aware WebView tab for Kamio (separate from sandboxed `neon-page://`).
 //!
-//! Because this is a top-level `WKWebView`, Kamio's `X-Frame-Options: DENY` and
-//! `frame-ancestors 'none'` do not block it. External hosts open in the browser.
+//! A top-level `WKWebView` is not an iframe, so Kamio's `X-Frame-Options: DENY`
+//! and `frame-ancestors 'none'` do not block it. External hosts open in the browser.
 
 use gpui_kit::{
     Context, EventEmitter, FontWeight, Render, SharedString, Window,
@@ -13,7 +13,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use neon_kamio::Client;
+use neon_kamio::{Client, same_origin};
 
 #[cfg(target_os = "macos")]
 use {
@@ -39,24 +39,31 @@ pub struct KamioView {
 
 impl EventEmitter<Action> for KamioView {}
 
+/// Resolves a path or absolute URL against `server`. Returns `None` for other origins.
+fn resolve(server: &str, url_or_path: &str) -> Option<String> {
+    let trimmed = url_or_path.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        same_origin(trimmed, server).then(|| trimmed.to_string())
+    } else if trimmed.starts_with('/') {
+        Some(format!("{server}{trimmed}"))
+    } else {
+        Some(format!("{server}/{trimmed}"))
+    }
+}
+
 impl KamioView {
     pub fn new(
         client: Option<&Client>,
-        initial_path: &str,
+        initial: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let server = client
             .map(|c| c.server().to_string())
             .unwrap_or_else(|| neon_kamio::SERVER.to_string());
-        let path = if initial_path.starts_with('/') {
-            initial_path.to_string()
-        } else {
-            format!("/{initial_path}")
-        };
-        let initial_url = format!("{server}{path}");
+        let initial_url = resolve(&server, initial).unwrap_or_else(|| format!("{server}/links"));
         let mut this = Self {
-            server: server.clone(),
+            server,
             current_url: initial_url.clone(),
             title: None,
             problem: None,
@@ -70,34 +77,29 @@ impl KamioView {
     }
 
     pub fn navigate(&mut self, url_or_path: &str, client: Option<&Client>, cx: &mut Context<Self>) {
-        if let Some(client) = client {
-            self.server = client.server().to_string();
-        }
-        let target = if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
-            if !same_origin(url_or_path, &self.server) {
-                cx.open_url(url_or_path);
-                return;
-            }
-            url_or_path.to_string()
-        } else {
-            let path = if url_or_path.starts_with('/') {
-                url_or_path.to_string()
-            } else {
-                format!("/{url_or_path}")
-            };
-            format!("{}{path}", self.server)
+        let Some(target) = resolve(&self.server, url_or_path) else {
+            cx.open_url(url_or_path);
+            return;
         };
         self.current_url = target.clone();
         self.problem = None;
         #[cfg(target_os = "macos")]
         if let Some(view) = &self.view {
-            if let Some(client) = client {
-                apply_session_cookie(view.read(cx).raw(), client);
-            }
-            if let Err(err) = view.read(cx).raw().load_url(&target) {
-                self.problem = Some(format!("Could not open {target}: {err}").into());
-            }
+            let handle = view.read(cx).handle();
+            let token = client.and_then(|c| c.session_token().ok().flatten());
+            let server = self.server.clone();
+            cx.spawn(async move |this, cx| {
+                if let Err(err) = sync_and_load(&handle, &server, token, &target) {
+                    let _ = this.update(cx, |this, cx| {
+                        this.problem = Some(format!("Could not open {target}: {err}").into());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = client;
         cx.notify();
     }
 
@@ -110,11 +112,45 @@ impl KamioView {
         let _ = (visible, cx);
     }
 
+    /// Removes the `auth_token` cookie from the WebView store (outside any `App` borrow).
+    pub fn clear_session(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = &self.view {
+            let handle = view.read(cx).handle();
+            let server = self.server.clone();
+            cx.spawn(async move |_, _| {
+                if let Some(cookie) = build_cookie(&server, "") {
+                    let _ = handle.raw().delete_cookie(&cookie);
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
+    }
+
     pub fn sync_session(&self, client: &Client, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         if let Some(view) = &self.view {
-            apply_session_cookie(view.read(cx).raw(), client);
-            view.read(cx).raw().reload().ok();
+            let handle = view.read(cx).handle();
+            let server = self.server.clone();
+            let token = client.session_token().ok().flatten();
+            cx.spawn(async move |_, _| {
+                match token {
+                    Some(tok) => {
+                        if let Some(cookie) = build_cookie(&server, &tok) {
+                            let _ = handle.raw().set_cookie(&cookie);
+                        }
+                    }
+                    None => {
+                        if let Some(cookie) = build_cookie(&server, "") {
+                            let _ = handle.raw().delete_cookie(&cookie);
+                        }
+                    }
+                }
+                let _ = handle.raw().reload();
+            })
+            .detach();
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (client, cx);
@@ -133,52 +169,50 @@ impl KamioView {
         }
         let (nav_tx, mut nav_rx) = futures_channel::mpsc::unbounded::<String>();
         let nav_tx2 = nav_tx.clone();
-        let allowed_origin = self.server.clone();
-        let allowed_origin2 = self.server.clone();
+        let origin = self.server.clone();
+        let origin2 = self.server.clone();
         let (title_tx, mut title_rx) = futures_channel::mpsc::unbounded::<String>();
 
         let builder = wry::WebViewBuilder::new()
             .with_incognito(false)
             .with_hotkeys_zoom(true)
             .with_navigation_handler(move |url| {
-                if same_origin(&url, &allowed_origin) {
+                if same_origin(&url, &origin) {
                     return true;
                 }
-                if url.starts_with("neon://")
-                    || url.starts_with("https://")
-                    || url.starts_with("http://")
-                {
-                    nav_tx.unbounded_send(url).ok();
-                }
+                forward_url(&url, &nav_tx);
                 false
             })
             .with_new_window_req_handler(move |url, _| {
-                if same_origin(&url, &allowed_origin2) {
-                    return wry::NewWindowResponse::Allow;
-                }
-                if url.starts_with("neon://")
-                    || url.starts_with("https://")
-                    || url.starts_with("http://")
-                {
+                // Always deny bare popup windows; route same-origin links back into this tab.
+                if same_origin(&url, &origin2) {
                     nav_tx2.unbounded_send(url).ok();
+                } else {
+                    forward_url(&url, &nav_tx2);
                 }
                 wry::NewWindowResponse::Deny
             })
             .with_document_title_changed_handler(move |title| {
                 title_tx.unbounded_send(title).ok();
-            })
-            .with_url(initial_url);
+            });
 
         match gpui_webview::WebView::build(builder, window, cx) {
             Ok(view) => {
-                if let Some(client) = client {
-                    apply_session_cookie(view.raw(), client);
-                    if client.signed_in() {
-                        // Reload once the cookie is in the WKWebView store.
-                        view.raw().load_url(initial_url).ok();
-                    }
-                }
+                let handle = view.handle();
+                let server = self.server.clone();
+                let token = client.and_then(|c| c.session_token().ok().flatten());
+                let target = initial_url.to_string();
                 self.view = Some(cx.new(|_| view));
+                // Set cookie before first load, outside GPUI's App borrow.
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Err(err) = sync_and_load(&handle, &server, token, &target) {
+                        let _ = this.update(cx, |this, cx| {
+                            this.problem = Some(format!("Could not open {target}: {err}").into());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Err(error) => {
                 self.problem = Some(format!("Could not open Kamio view: {error}").into());
@@ -187,9 +221,11 @@ impl KamioView {
 
         let nav_task = cx.spawn_in(window, async move |this, cx| {
             while let Some(url) = nav_rx.next().await {
-                let _ = this.update(cx, |_, cx| {
+                let _ = this.update(cx, |this, cx| {
                     if url.starts_with("neon://") {
                         cx.emit(Action::DeepLink(url));
+                    } else if same_origin(&url, &this.server) {
+                        this.navigate(&url, None, cx);
                     } else {
                         cx.open_url(&url);
                     }
@@ -214,50 +250,49 @@ impl KamioView {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_session_cookie(webview: &wry::WebView, client: &Client) {
-    let Ok(Some(token)) = client.session_token() else {
-        return;
-    };
-    let server = client.server();
-    let Some(host) = authority_host(server) else {
-        return;
-    };
-    let secure = server.starts_with("https://");
-    let cookie = wry::cookie::Cookie::build(("auth_token", token))
-        .domain(host.to_string())
-        .path("/")
-        .http_only(true)
-        .secure(secure)
-        .same_site(wry::cookie::SameSite::Strict)
-        .build();
-    let _ = webview.set_cookie(&cookie);
+fn forward_url(url: &str, tx: &futures_channel::mpsc::UnboundedSender<String>) {
+    if url.starts_with("neon://") || url.starts_with("https://") || url.starts_with("http://") {
+        tx.unbounded_send(url.to_string()).ok();
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn authority_host(origin: &str) -> Option<&str> {
-    let rest = origin.split_once("://")?.1;
-    let authority = rest.split('/').next()?;
-    if let Some(ipv6) = authority.strip_prefix('[') {
-        return ipv6.split(']').next();
+fn sync_and_load(
+    handle: &gpui_webview::WebViewHandle,
+    server: &str,
+    token: Option<String>,
+    target: &str,
+) -> wry::Result<()> {
+    if let Some(tok) = token
+        && let Some(cookie) = build_cookie(server, &tok)
+    {
+        handle.raw().set_cookie(&cookie)?;
     }
-    Some(authority.split(':').next().unwrap_or(authority))
+    handle.raw().load_url(target)
 }
 
-fn same_origin(url: &str, origin: &str) -> bool {
-    let origin = origin.trim_end_matches('/');
-    url == origin
-        || url.strip_prefix(origin).is_some_and(|rest| {
-            rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
-        })
+#[cfg(target_os = "macos")]
+fn build_cookie(server: &str, value: &str) -> Option<wry::cookie::Cookie<'static>> {
+    let rest = server.split_once("://")?.1;
+    let authority = rest.split('/').next()?;
+    let host = authority.split(':').next().unwrap_or(authority);
+    Some(
+        wry::cookie::Cookie::build(("auth_token", value.to_string()))
+            .domain(host.to_string())
+            .path("/")
+            .http_only(true)
+            .secure(server.starts_with("https://"))
+            .same_site(wry::cookie::SameSite::Strict)
+            .build(),
+    )
 }
 
 impl Render for KamioView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (links_url, account_url, open_url) = (
+        let (links_url, account_url) = (
             format!("{}/links", self.server),
             format!("{}/account", self.server),
-            self.current_url.clone(),
         );
         let title = self
             .title
@@ -319,7 +354,17 @@ impl Render for KamioView {
                     .xsmall()
                     .ghost()
                     .label("Browser")
-                    .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        #[cfg(target_os = "macos")]
+                        let url = this
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.read(cx).raw().url().ok())
+                            .unwrap_or_else(|| this.current_url.clone());
+                        #[cfg(not(target_os = "macos"))]
+                        let url = this.current_url.clone();
+                        cx.open_url(&url);
+                    })),
             )
             .child(
                 Button::new("kamio-close")
@@ -359,14 +404,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_origin_checks_exact_boundary() {
-        assert!(same_origin("https://kamio.ink", "https://kamio.ink"));
-        assert!(same_origin("https://kamio.ink/links", "https://kamio.ink"));
-        assert!(same_origin("https://kamio.ink?a=1", "https://kamio.ink"));
-        assert!(!same_origin(
-            "https://kamio.ink.evil/x",
-            "https://kamio.ink"
-        ));
-        assert!(!same_origin("https://other.example/", "https://kamio.ink"));
+    fn resolve_handles_paths_and_absolute_urls() {
+        assert_eq!(
+            resolve("https://kamio.ink", "https://kamio.ink/blob/a.html").as_deref(),
+            Some("https://kamio.ink/blob/a.html")
+        );
+        assert_eq!(
+            resolve("https://kamio.ink", "/links").as_deref(),
+            Some("https://kamio.ink/links")
+        );
+        assert_eq!(
+            resolve("https://kamio.ink", "account").as_deref(),
+            Some("https://kamio.ink/account")
+        );
+        assert_eq!(resolve("https://kamio.ink", "https://evil.example/"), None);
+    }
+
+    #[gpui_kit::test]
+    fn new_with_absolute_url_does_not_double_prefix(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let client = Client::new("https://kamio.ink", std::path::PathBuf::from("none.json"));
+        let mut made = None;
+        cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                KamioView::new(Some(&client), "https://kamio.ink/blob/a.html", window, cx)
+            });
+            made = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        assert_eq!(
+            made.unwrap().read_with(cx, |v, _| v.current_url.clone()),
+            "https://kamio.ink/blob/a.html"
+        );
     }
 }

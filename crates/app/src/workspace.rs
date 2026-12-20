@@ -6,12 +6,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use futures_channel::mpsc::{UnboundedReceiver, unbounded};
+use futures_channel::mpsc::unbounded;
 use futures_util::StreamExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, ClipboardItem, Context, Entity, Global, KeyBinding, Menu,
-    MenuItem, OsAction, PathPromptOptions, PromptLevel, Render, SharedString, Subscription, Task,
-    TestSupportExt as _, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, Bounds, Context, Entity, Global, KeyBinding, Menu, MenuItem, OsAction,
+    PathPromptOptions, PromptLevel, Render, SharedString, Subscription, Task, TestSupportExt as _,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
     component::{
         ActiveTheme as _, WindowExt as _,
         input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
@@ -22,7 +22,7 @@ use gpui_kit::{
     prelude::*,
     px, size,
 };
-use neon_kamio::{Client, ConnectRequest, NEON_AUTH_REDIRECT};
+use neon_kamio::{Client, ConnectRequest, SessionMeta, same_origin};
 use neon_vault::{Error, FolderPath, Kind, NotePath};
 use notify::RecommendedWatcher;
 
@@ -81,8 +81,11 @@ enum Page {
     Settings,
 }
 
-struct OpenUrls(std::sync::Mutex<Option<UnboundedReceiver<String>>>);
-impl Global for OpenUrls {}
+struct ActiveWorkspace {
+    window: AnyWindowHandle,
+    workspace: WeakEntity<Workspace>,
+}
+impl Global for ActiveWorkspace {}
 
 pub struct Workspace {
     library: Entity<Library>,
@@ -92,7 +95,7 @@ pub struct Workspace {
     bookmarks: Entity<Bookmarks>,
     kamio_view: Option<Entity<KamioView>>,
     kamio_view_sub: Option<Subscription>,
-    pending_connect: Option<ConnectRequest>,
+    pending_connect: Option<(ConnectRequest, Client)>,
     skills: Entity<SkillsPage>,
     settings_page: Entity<SettingsPage>,
     page: Page,
@@ -127,10 +130,7 @@ fn kamio_client_for(settings: &Settings) -> Option<Client> {
     if cfg!(test) {
         return None;
     }
-    match settings.kamio_server() {
-        Some(server) => Client::for_server(&server),
-        None => Client::from_environment(),
-    }
+    Client::for_server(settings.kamio_server().as_deref())
 }
 
 impl Workspace {
@@ -154,7 +154,7 @@ impl Workspace {
             page.set_client(kamio.clone(), cx);
             page
         });
-        let bookmarks = cx.new(|_| Bookmarks::new(kamio.clone()));
+        let bookmarks = cx.new(|cx| Bookmarks::new(kamio.clone(), window, cx));
         // Tests must not find the user's agents.
         let home = if cfg!(test) {
             None
@@ -164,8 +164,13 @@ impl Workspace {
         let skills =
             cx.new(|cx| SkillsPage::new(settings.skills(), home, library.read(cx).vault().root()));
         let settings_page = cx.new(|cx| {
-            let mut page = SettingsPage::new(settings.appearance(), settings.embedded_browser());
-            page.update_kamio(kamio.as_ref(), None, cx);
+            let mut page = SettingsPage::new(
+                settings.appearance(),
+                settings.embedded_browser(),
+                window,
+                cx,
+            );
+            page.update_kamio(kamio.as_ref(), None, window, cx);
             page
         });
         let subscriptions = vec![
@@ -489,15 +494,56 @@ impl Workspace {
         kamio_client_for(&self.settings)
     }
 
-    fn sync_kamio_clients(&mut self, cx: &mut Context<Self>) {
+    fn drop_kamio_view(&mut self, clear_cookie: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.kamio_view.take() {
+            if clear_cookie {
+                view.update(cx, |v, cx| v.clear_session(cx));
+            }
+            view.update(cx, |v, cx| v.set_visible(false, cx));
+        }
+        self.kamio_view_sub = None;
+        self.tabs.retain(|(page, _)| *page != Page::Kamio);
+        if self.page == Page::Kamio {
+            self.page = Page::Note;
+            if !self.tabs.is_empty() {
+                self.select_tab(self.tabs.len() - 1, window, cx);
+            }
+        }
+    }
+
+    fn sync_kamio_clients(
+        &mut self,
+        reset_view: bool,
+        clear_cookie: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let client = self.kamio_client();
         self.publications
             .update(cx, |p, cx| p.set_client(client.clone(), cx));
         self.bookmarks
             .update(cx, |b, cx| b.set_client(client.clone(), cx));
-        self.settings_page
-            .update(cx, |s, cx| s.update_kamio(client.as_ref(), None, cx));
-        if let (Some(view), Some(client)) = (&self.kamio_view, client.as_ref()) {
+        self.settings_page.update(cx, |s, cx| {
+            s.update_kamio(client.as_ref(), None, window, cx)
+        });
+        if let Some(view) = &self.preview {
+            view.update(cx, |v, cx| v.set_kamio(client.clone(), cx));
+        }
+        for view in self.hidden_previews.values() {
+            view.update(cx, |v, cx| v.set_kamio(client.clone(), cx));
+        }
+        let viewers = self.viewers.clone();
+        for (handle, viewer) in viewers {
+            if let Some(viewer) = viewer.upgrade() {
+                let c = client.clone();
+                let _ = handle.update(cx, |_, _, cx| {
+                    viewer.update(cx, |v, cx| v.set_kamio(c, cx));
+                });
+            }
+        }
+        if reset_view {
+            self.drop_kamio_view(clear_cookie, window, cx);
+        } else if let (Some(view), Some(client)) = (&self.kamio_view, client.as_ref()) {
             view.update(cx, |v, cx| v.sync_session(client, cx));
         }
     }
@@ -530,10 +576,10 @@ impl Workspace {
             notice("Kamio session storage is unavailable.".into(), window, cx);
             return;
         };
-        match client.connect_request("neon", NEON_AUTH_REDIRECT) {
+        match client.connect_request() {
             Ok(req) => {
                 let url = req.url.clone();
-                self.pending_connect = Some(req);
+                self.pending_connect = Some((req, client));
                 cx.open_url(&url);
                 info_notice(
                     "Finish signing in to Kamio in your browser.".into(),
@@ -549,6 +595,38 @@ impl Workspace {
         }
     }
 
+    fn finish_sign_in(
+        &mut self,
+        work: impl FnOnce() -> neon_kamio::Result<SessionMeta> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = cx.background_executor().spawn(async move { work() });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = job.await;
+            this.update_in(cx, |this, window, cx| match outcome {
+                Ok(_) => {
+                    this.sync_kamio_clients(false, false, window, cx);
+                    info_notice("Signed in to Kamio.".into(), window, cx);
+                    if this.page == Page::Links {
+                        this.bookmarks.update(cx, |b, cx| b.refresh(window, cx));
+                    } else if this.page == Page::Publications {
+                        this.publications.update(cx, |p, cx| p.refresh(window, cx));
+                    }
+                }
+                Err(err) => {
+                    let client = this.kamio_client();
+                    this.settings_page.update(cx, |p, cx| {
+                        p.update_kamio(client.as_ref(), Some(err.to_string()), window, cx)
+                    });
+                    notice(format!("Kamio sign-in failed: {err}"), window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn on_bookmarks(
         &mut self,
         _: &Entity<Bookmarks>,
@@ -560,19 +638,14 @@ impl Workspace {
             bookmarks::Action::Close => self.close_page(window, cx),
             bookmarks::Action::OpenKamio(path) => self.open_kamio(path, window, cx),
             bookmarks::Action::SignInBrowser => self.start_browser_sign_in(window, cx),
-            bookmarks::Action::InsertLink { title, url } => {
-                let md = format!("[{title}]({url})");
-                cx.write_to_clipboard(ClipboardItem::new_string(md));
-                info_notice("Copied Markdown link to clipboard.".into(), window, cx);
-            }
         }
     }
 
-    fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         let client = self.kamio_client();
         self.activate(Page::Settings, None, cx);
         self.settings_page.update(cx, |page, cx| {
-            page.update_kamio(client.as_ref(), None, cx);
+            page.update_kamio(client.as_ref(), None, window, cx);
             page.refresh(cx);
         });
         cx.notify();
@@ -597,18 +670,19 @@ impl Workspace {
                 }
             }
             settings_page::Action::KamioServer(next) => {
-                if let Some(raw) = next.as_deref()
-                    && let Err(err) = neon_kamio::normalize_server(raw)
-                {
-                    let client = self.kamio_client();
-                    self.settings_page.update(cx, |p, cx| {
-                        p.update_kamio(client.as_ref(), Some(err.to_string()), cx)
-                    });
-                    return;
-                }
-                let normalized = next
-                    .as_deref()
-                    .and_then(|s| neon_kamio::normalize_server(s).ok());
+                let normalized = match next.as_deref() {
+                    Some(raw) => match neon_kamio::normalize_server(raw) {
+                        Ok(url) => Some(url),
+                        Err(err) => {
+                            let client = self.kamio_client();
+                            self.settings_page.update(cx, |p, cx| {
+                                p.update_kamio(client.as_ref(), Some(err.to_string()), window, cx)
+                            });
+                            return;
+                        }
+                    },
+                    None => None,
+                };
                 if let Err(error) = self.settings.set_kamio_server(normalized.as_deref()) {
                     notice(
                         format!("Could not remember Kamio server: {error}"),
@@ -617,7 +691,8 @@ impl Workspace {
                     );
                     return;
                 }
-                self.sync_kamio_clients(cx);
+                self.pending_connect = None;
+                self.sync_kamio_clients(true, false, window, cx);
             }
             settings_page::Action::KamioSignInBrowser => self.start_browser_sign_in(window, cx),
             settings_page::Action::KamioSignInToken(token) => {
@@ -625,26 +700,7 @@ impl Workspace {
                     return notice("Kamio session storage is unavailable.".into(), window, cx);
                 };
                 let token = token.clone();
-                let job = cx
-                    .background_executor()
-                    .spawn(async move { client.sign_in(&token) });
-                cx.spawn_in(window, async move |this, cx| {
-                    let result = job.await;
-                    this.update_in(cx, |this, window, cx| match result {
-                        Ok(_) => {
-                            this.sync_kamio_clients(cx);
-                            info_notice("Signed in to Kamio.".into(), window, cx);
-                        }
-                        Err(err) => {
-                            let client = this.kamio_client();
-                            this.settings_page.update(cx, |p, cx| {
-                                p.update_kamio(client.as_ref(), Some(err.to_string()), cx)
-                            });
-                        }
-                    })
-                    .ok();
-                })
-                .detach();
+                self.finish_sign_in(move || client.sign_in(&token), window, cx);
             }
             settings_page::Action::KamioSignOut => {
                 let Some(client) = self.kamio_client() else {
@@ -656,7 +712,7 @@ impl Workspace {
                 cx.spawn_in(window, async move |this, cx| {
                     let result = job.await;
                     this.update_in(cx, |this, window, cx| {
-                        this.sync_kamio_clients(cx);
+                        this.sync_kamio_clients(true, true, window, cx);
                         match result {
                             Ok(()) => info_notice("Signed out of Kamio.".into(), window, cx),
                             Err(err) => notice(format!("Sign-out failed: {err}"), window, cx),
@@ -677,7 +733,7 @@ impl Workspace {
         };
         match link {
             DeepLink::AuthCallback { state, code, error } => {
-                let Some(pending) = self.pending_connect.take() else {
+                let Some((pending, client)) = self.pending_connect.take() else {
                     return notice(
                         "No Kamio sign-in is waiting for a reply.".into(),
                         window,
@@ -685,7 +741,7 @@ impl Workspace {
                     );
                 };
                 if pending.state != state {
-                    self.pending_connect = Some(pending);
+                    self.pending_connect = Some((pending, client));
                     return notice(
                         "Ignored Kamio sign-in reply (state mismatch).".into(),
                         window,
@@ -698,36 +754,12 @@ impl Workspace {
                 let Some(code) = code else {
                     return;
                 };
-                let Some(client) = self.kamio_client() else {
-                    return notice("Kamio session storage is unavailable.".into(), window, cx);
-                };
                 let verifier = pending.verifier;
-                let job = cx
-                    .background_executor()
-                    .spawn(async move { client.connect_exchange(&code, &verifier) });
-                cx.spawn_in(window, async move |this, cx| {
-                    let outcome = job.await;
-                    this.update_in(cx, |this, window, cx| match outcome {
-                        Ok(_) => {
-                            this.sync_kamio_clients(cx);
-                            info_notice("Signed in to Kamio.".into(), window, cx);
-                            if this.page == Page::Links {
-                                this.bookmarks.update(cx, |b, cx| b.refresh(window, cx));
-                            } else if this.page == Page::Publications {
-                                this.publications.update(cx, |p, cx| p.refresh(window, cx));
-                            }
-                        }
-                        Err(err) => {
-                            let client = this.kamio_client();
-                            this.settings_page.update(cx, |p, cx| {
-                                p.update_kamio(client.as_ref(), Some(err.to_string()), cx)
-                            });
-                            notice(format!("Kamio sign-in failed: {err}"), window, cx);
-                        }
-                    })
-                    .ok();
-                })
-                .detach();
+                self.finish_sign_in(
+                    move || client.connect_exchange(&code, &verifier),
+                    window,
+                    cx,
+                );
             }
             DeepLink::Links { table } => {
                 self.activate(Page::Links, None, cx);
@@ -750,14 +782,14 @@ impl Workspace {
             DeepLink::OpenUrl(url) => {
                 let matches_kamio = self
                     .kamio_client()
-                    .is_some_and(|c| url.starts_with(c.server()));
+                    .is_some_and(|c| same_origin(&url, c.server()));
                 if matches_kamio {
                     self.open_kamio(&url, window, cx);
                 } else {
                     cx.open_url(&url);
                 }
             }
-            DeepLink::Settings { .. } => self.open_settings(&OpenSettings, window, cx),
+            DeepLink::Settings => self.open_settings(&OpenSettings, window, cx),
         }
     }
 
@@ -912,7 +944,12 @@ impl Workspace {
                 Page::Skills => SidebarEvent::Skills,
                 Page::Links => SidebarEvent::Bookmarks,
                 Page::Kamio => {
-                    self.open_kamio("/links", window, cx);
+                    if let Some(view) = &self.kamio_view {
+                        view.update(cx, |v, cx| v.set_visible(true, cx));
+                        self.activate(Page::Kamio, None, cx);
+                    } else {
+                        self.open_kamio("/links", window, cx);
+                    }
                     return;
                 }
                 _ => SidebarEvent::Publications,
@@ -941,6 +978,12 @@ impl Workspace {
         }
         if let (Page::Preview, Some(path)) = &self.tabs[i] {
             self.hidden_previews.remove(path);
+        }
+        if let (Page::Kamio, _) = &self.tabs[i] {
+            if let Some(view) = self.kamio_view.take() {
+                view.update(cx, |v, cx| v.set_visible(false, cx));
+            }
+            self.kamio_view_sub = None;
         }
         self.tabs.remove(i);
         if active {
@@ -1551,8 +1594,24 @@ pub fn run(settings: Settings) -> neon_vault::Result<()> {
         }
     });
     app.run(move |cx: &mut App| {
-        cx.set_global(OpenUrls(std::sync::Mutex::new(Some(url_rx))));
         crate::look::init(cx);
+        cx.spawn(async move |cx| {
+            let mut rx = url_rx;
+            while let Some(url) = rx.next().await {
+                cx.update(|cx| {
+                    let Some(active) = cx.try_global::<ActiveWorkspace>() else {
+                        return;
+                    };
+                    let (handle, weak) = (active.window, active.workspace.clone());
+                    if let Some(ws) = weak.upgrade() {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            ws.update(cx, |ws, cx| ws.handle_deep_link(&url, window, cx));
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
         cx.bind_keys([
             KeyBinding::new("cmd-n", NewNote, None),
             KeyBinding::new("cmd-o", OpenVault, None),
@@ -1640,24 +1699,15 @@ fn open(
             workspace.start_watching(window, cx);
             workspace.look_for_update(cx);
         }
-        if let Some(mut rx) = cx
-            .try_global::<OpenUrls>()
-            .and_then(|g| g.0.lock().ok().and_then(|mut opt| opt.take()))
-        {
-            cx.spawn_in(window, async move |this, cx| {
-                while let Some(url) = rx.next().await {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.handle_deep_link(&url, window, cx);
-                    });
-                }
-            })
-            .detach();
-        }
         // Without the keyboard somewhere in the window, no menu item would reach it.
         workspace
             .sidebar
             .update(cx, |sidebar, cx| sidebar.take_keyboard(window, cx));
         workspace
+    });
+    cx.set_global(ActiveWorkspace {
+        window: window.window_handle(),
+        workspace: workspace.downgrade(),
     });
     let closing = workspace.downgrade();
     window.on_window_should_close(cx, move |window, cx| {

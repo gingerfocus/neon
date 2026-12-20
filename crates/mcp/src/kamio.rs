@@ -2,11 +2,18 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use neon_kamio::{Client, FetchAll, LinkRow, Table};
+use neon_kamio::{Client, LinkRow, Table};
 use neon_vault::{Address, NotePath, Revision, Vault, page};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::tools::{Args, Failed, Outcome, resolve};
+use crate::tools::{Args, Failed, Outcome, annotations, resolve, tool};
+
+pub fn is_kamio_only(name: &str) -> bool {
+    matches!(
+        name,
+        "kamio_status" | "kamio_links_list" | "kamio_links_add" | "kamio_links_delete"
+    )
+}
 
 pub fn definitions() -> Vec<Value> {
     vec![
@@ -16,24 +23,24 @@ pub fn definitions() -> Vec<Value> {
             "Reports the configured Kamio server, whether Neon is signed in, cached session expiry, and account details from whoami when online.",
             json!({}),
             &[],
-            annotations(true, false, true),
+            annotations(true, false, true, true),
         ),
         tool(
             "kamio_links_list",
             "List Kamio bookmarks",
-            "Lists Kamio Links bookmark tables and their rows. Pass `table` (table id or exact name) to show only one table.",
+            "Lists Kamio Links bookmark tables and their rows. Pass `table` (table id or name) to show only one table.",
             json!({
                 "table": {"type": "string", "description": "Optional table id or name."},
             }),
             &[],
-            annotations(true, false, true),
+            annotations(true, false, true, true),
         ),
         tool(
             "kamio_links_add",
             "Add a Kamio bookmark",
-            "Adds a bookmark row to a Kamio Links table (matching table id or exact name).",
+            "Adds a bookmark row to a Kamio Links table (matching table id or name).",
             json!({
-                "table": {"type": "string", "description": "Table id or exact name."},
+                "table": {"type": "string", "description": "Table id or name."},
                 "url": {"type": "string", "description": "Bookmark target URL."},
                 "title": {"type": "string", "description": "Display title (defaults to the URL)."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags."},
@@ -41,19 +48,19 @@ pub fn definitions() -> Vec<Value> {
                 "prepend": {"type": "boolean", "default": false, "description": "Insert at the top of the table."},
             }),
             &["table", "url"],
-            annotations(false, false, false),
+            annotations(false, false, false, true),
         ),
         tool(
             "kamio_links_delete",
             "Delete a Kamio bookmark",
             "Deletes a bookmark row from a Kamio Links table by URL (and optional created timestamp).",
             json!({
-                "table": {"type": "string", "description": "Table id or exact name."},
+                "table": {"type": "string", "description": "Table id or name."},
                 "url": {"type": "string", "description": "Bookmark target URL to remove."},
                 "created": {"type": "integer", "description": "Optional row created timestamp (epoch ms) to disambiguate duplicates."},
             }),
             &["table", "url"],
-            annotations(false, true, false),
+            annotations(false, true, false, true),
         ),
         tool(
             "kamio_publish_page",
@@ -64,20 +71,28 @@ pub fn definitions() -> Vec<Value> {
                 "table": {"type": "string", "description": "Optional Kamio Links table id or name to bookmark the published URL in."},
             }),
             &["note"],
-            annotations(false, false, false),
+            annotations(false, false, false, true),
         ),
     ]
 }
 
 pub fn default_client() -> Result<Client, Failed> {
-    let client = match neon_vault::chosen_kamio_server() {
-        Some(server) => Client::for_server(&server),
-        None => Client::from_environment(),
-    };
-    client.ok_or_else(|| Failed("Kamio session storage is unavailable (no home directory).".into()))
+    let server = neon_vault::chosen_kamio_server();
+    Client::for_server(server.as_deref())
+        .ok_or_else(|| Failed("Kamio session storage is unavailable (no home directory).".into()))
 }
 
-pub fn status(client: &Client, arguments: &serde_json::Map<String, Value>) -> Outcome {
+pub fn call_only(client: &Client, name: &str, arguments: &Map<String, Value>) -> Outcome {
+    match name {
+        "kamio_status" => status(client, arguments),
+        "kamio_links_list" => links_list(client, arguments),
+        "kamio_links_add" => links_add(client, arguments),
+        "kamio_links_delete" => links_delete(client, arguments),
+        _ => Err(Failed(format!("Unknown tool: {name}"))),
+    }
+}
+
+pub fn status(client: &Client, arguments: &Map<String, Value>) -> Outcome {
     let _args = Args::new(arguments, &[])?;
     let mut lines = vec![format!("server: {}", client.server())];
     if !client.signed_in() {
@@ -92,10 +107,16 @@ pub fn status(client: &Client, arguments: &serde_json::Map<String, Value>) -> Ou
     match client.whoami() {
         Ok(user) => {
             lines.push(format!("user_id: {}", user.id));
-            if let Some(name) = user.name {
+            if let Some(name) = user
+                .name
+                .or_else(|| meta.as_ref()?.user.as_ref()?.name.clone())
+            {
                 lines.push(format!("name: {name}"));
             }
-            if let Some(email) = user.email {
+            if let Some(email) = user
+                .email
+                .or_else(|| meta.as_ref()?.user.as_ref()?.email.clone())
+            {
                 lines.push(format!("email: {email}"));
             }
             lines.push(format!("admin: {}", user.admin));
@@ -111,16 +132,12 @@ pub fn status(client: &Client, arguments: &serde_json::Map<String, Value>) -> Ou
     Ok(vec![lines.join("\n")])
 }
 
-pub fn links_list(client: &Client, arguments: &serde_json::Map<String, Value>) -> Outcome {
+pub fn links_list(client: &Client, arguments: &Map<String, Value>) -> Outcome {
     let args = Args::new(arguments, &["table"])?;
-    let filter = args.optional_text("table")?;
-    let tables = fetch_tables(client)?;
-    let selected: Vec<&Table> = match filter {
+    let tables = client.links_all().map_err(|e| Failed(e.to_string()))?;
+    let selected: Vec<&Table> = match args.optional_text("table")? {
         None => tables.iter().collect(),
-        Some(needle) => {
-            let table = find_table(&tables, needle)?;
-            vec![table]
-        }
+        Some(needle) => vec![find_table(&tables, needle)?],
     };
     if selected.is_empty() {
         return Ok(vec!["No Kamio bookmark tables yet.".into()]);
@@ -130,10 +147,10 @@ pub fn links_list(client: &Client, arguments: &serde_json::Map<String, Value>) -
         .map(|table| {
             let mut lines = vec![format!(
                 "{} (id: {}, {} links, rev {})",
-                table.meta.name,
-                table.meta.id,
+                table.name,
+                table.id,
                 table.rows.len(),
-                table.meta.revision
+                table.revision
             )];
             for row in &table.rows {
                 let title = if row.title.is_empty() {
@@ -156,12 +173,11 @@ pub fn links_list(client: &Client, arguments: &serde_json::Map<String, Value>) -
     Ok(vec![out.join("\n\n")])
 }
 
-pub fn links_add(client: &Client, arguments: &serde_json::Map<String, Value>) -> Outcome {
+pub fn links_add(client: &Client, arguments: &Map<String, Value>) -> Outcome {
     let args = Args::new(
         arguments,
         &["table", "url", "title", "tags", "notes", "prepend"],
     )?;
-    let table_ref = args.text("table")?;
     let url = args.text("url")?.trim();
     if url.is_empty() {
         return Err(Failed("`url` is blank.".into()));
@@ -171,44 +187,40 @@ pub fn links_add(client: &Client, arguments: &serde_json::Map<String, Value>) ->
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(url);
-    let tags = args.strings("tags")?;
-    let notes = args
-        .optional_text("notes")?
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     let prepend = match arguments.get("prepend") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(Failed("`prepend` must be true or false".into())),
     };
-
-    let tables = fetch_tables(client)?;
-    let table = find_table(&tables, table_ref)?;
+    let tables = client.links_all().map_err(|e| Failed(e.to_string()))?;
+    let table = find_table(&tables, args.text("table")?)?;
     let row = LinkRow {
         title: title.to_string(),
         target: url.to_string(),
-        tags,
-        notes,
+        tags: args.strings("tags")?,
+        notes: args
+            .optional_text("notes")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         created: now_ms(),
         ..LinkRow::default()
     };
     let updated = client
-        .links_add_row(&table.meta.id, &row, Some(table.meta.revision), prepend)
+        .links_add_row(&table.id, &row, prepend)
         .map_err(|e| Failed(e.to_string()))?;
     Ok(vec![format!(
         "Added {} to {} (id: {}, {} links, rev {}).",
         row.target,
-        updated.meta.name,
-        updated.meta.id,
+        updated.name,
+        updated.id,
         updated.rows.len(),
-        updated.meta.revision
+        updated.revision
     )])
 }
 
-pub fn links_delete(client: &Client, arguments: &serde_json::Map<String, Value>) -> Outcome {
+pub fn links_delete(client: &Client, arguments: &Map<String, Value>) -> Outcome {
     let args = Args::new(arguments, &["table", "url", "created"])?;
-    let table_ref = args.text("table")?;
     let url = args.text("url")?.trim();
     let created = match arguments.get("created") {
         None | Some(Value::Null) => None,
@@ -218,25 +230,21 @@ pub fn links_delete(client: &Client, arguments: &serde_json::Map<String, Value>)
             .map(Some)?,
         Some(_) => return Err(Failed("`created` must be an integer epoch ms".into())),
     };
-    let tables = fetch_tables(client)?;
-    let table = find_table(&tables, table_ref)?;
+    let tables = client.links_all().map_err(|e| Failed(e.to_string()))?;
+    let table = find_table(&tables, args.text("table")?)?;
     let updated = client
-        .links_delete_row(&table.meta.id, url, created, Some(table.meta.revision))
+        .links_delete_row(&table.id, url, created)
         .map_err(|e| Failed(e.to_string()))?;
     Ok(vec![format!(
         "Removed {url} from {} (id: {}, {} links, rev {}).",
-        updated.meta.name,
-        updated.meta.id,
+        updated.name,
+        updated.id,
         updated.rows.len(),
-        updated.meta.revision
+        updated.revision
     )])
 }
 
-pub fn publish_page(
-    vault: &Vault,
-    client: &Client,
-    arguments: &serde_json::Map<String, Value>,
-) -> Outcome {
+pub fn publish_page(vault: &Vault, client: &Client, arguments: &Map<String, Value>) -> Outcome {
     let args = Args::new(arguments, &["note", "table"])?;
     let path: NotePath = resolve(vault, args.text("note")?)?;
     if !path.is_html() {
@@ -244,107 +252,107 @@ pub fn publish_page(
             "{path} is not an HTML page; only .html notes can be published to Kamio."
         )));
     }
+    // Resolve the bookmark table BEFORE publishing so a bad table name never uploads blindly.
+    let target_table = match args.optional_text("table")? {
+        Some(table_ref) => {
+            let tables = client.links_all().map_err(|e| Failed(e.to_string()))?;
+            let found = find_table(&tables, table_ref)?;
+            Some((found.id.clone(), found.name.clone()))
+        }
+        None => None,
+    };
     let file = vault.read(&path)?;
     let html = page(&file.text);
     let rev = Revision::of(html);
     let published = client.publish(html).map_err(|e| Failed(e.to_string()))?;
-    vault.keep_address(
-        &path,
-        Address {
-            name: published.filename.clone(),
-            url: published.url.clone(),
-            text: rev,
-        },
-    )?;
+    vault
+        .keep_address(
+            &path,
+            Address {
+                name: published.filename.clone(),
+                url: published.url.clone(),
+                text: rev,
+            },
+        )
+        .map_err(|e| {
+            Failed(format!(
+                "Published to {}, but saving the address failed: {e}",
+                published.url
+            ))
+        })?;
     let mut lines = vec![
         format!("path: {path}"),
         format!("filename: {}", published.filename),
         format!("url: {}", published.url),
     ];
-    if let Some(table_ref) = args.optional_text("table")? {
-        let tables = fetch_tables(client)?;
-        let table = find_table(&tables, table_ref)?;
+    if let Some((table_id, _)) = target_table {
         let row = LinkRow {
             title: path.name().to_string(),
             target: published.url.clone(),
             created: now_ms(),
             ..LinkRow::default()
         };
-        let updated = client
-            .links_add_row(&table.meta.id, &row, Some(table.meta.revision), true)
-            .map_err(|e| {
-                Failed(format!(
-                    "Published to {}, but bookmarking failed: {e}",
-                    published.url
-                ))
-            })?;
+        let updated = client.links_add_row(&table_id, &row, true).map_err(|e| {
+            Failed(format!(
+                "Published to {}, but bookmarking failed: {e}",
+                published.url
+            ))
+        })?;
         lines.push(format!(
             "bookmarked_in: {} (id: {}, rev {})",
-            updated.meta.name, updated.meta.id, updated.meta.revision
+            updated.name, updated.id, updated.revision
         ));
     }
     Ok(vec![lines.join("\n")])
 }
 
-fn fetch_tables(client: &Client) -> Result<Vec<Table>, Failed> {
-    match client.links_all(None).map_err(|e| Failed(e.to_string()))? {
-        FetchAll::Updated { tables, etag } => {
-            let _ = client.save_links_cache(&tables, etag.as_deref());
-            Ok(tables)
-        }
-        FetchAll::NotModified => Ok(client
-            .load_links_cache()
-            .map(|c| c.tables)
-            .unwrap_or_default()),
-    }
-}
-
+/// Resolves a table reference: exact id, then exact name, then case-insensitive name.
+/// Fails cleanly if multiple tables match.
 fn find_table<'a>(tables: &'a [Table], needle: &str) -> Result<&'a Table, Failed> {
-    tables
+    if let Some(t) = tables.iter().find(|t| t.id == needle) {
+        return Ok(t);
+    }
+    let exact: Vec<&Table> = tables.iter().filter(|t| t.name == needle).collect();
+    match exact.as_slice() {
+        [only] => return Ok(only),
+        many if many.len() > 1 => {
+            let ids = many
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Failed(format!(
+                "multiple Kamio tables named {needle:?} (ids: {ids}); pass the table id"
+            )));
+        }
+        _ => {}
+    }
+    let folded: Vec<&Table> = tables
         .iter()
-        .find(|t| t.meta.id == needle || t.meta.name.eq_ignore_ascii_case(needle))
-        .ok_or_else(|| {
-            Failed(format!(
-                "no Kamio bookmark table named or with id {needle:?}; call kamio_links_list first"
-            ))
-        })
+        .filter(|t| t.name.eq_ignore_ascii_case(needle))
+        .collect();
+    match folded.as_slice() {
+        [only] => Ok(only),
+        many if many.len() > 1 => {
+            let ids = many
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(Failed(format!(
+                "multiple Kamio tables match {needle:?} (ids: {ids}); pass the table id"
+            )))
+        }
+        _ => Err(Failed(format!(
+            "no Kamio bookmark table named or with id {needle:?}; call kamio_links_list first"
+        ))),
+    }
 }
 
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
-}
-
-fn tool(
-    name: &str,
-    title: &str,
-    description: &str,
-    properties: Value,
-    required: &[&str],
-    annotations: Value,
-) -> Value {
-    json!({
-        "name": name,
-        "title": title,
-        "description": description,
-        "inputSchema": {
-            "type": "object",
-            "properties": properties,
-            "required": required,
-            "additionalProperties": false,
-        },
-        "annotations": annotations,
-    })
-}
-
-fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
-    json!({
-        "readOnlyHint": read_only,
-        "destructiveHint": destructive,
-        "idempotentHint": idempotent,
-        "openWorldHint": true,
-    })
 }
 
 #[cfg(test)]
@@ -393,6 +401,42 @@ mod tests {
     }
 
     #[test]
+    fn find_table_prefers_id_then_exact_name_and_rejects_ambiguity() {
+        let tables = vec![
+            Table {
+                id: "a".into(),
+                name: "reading".into(),
+                ..Table::default()
+            },
+            Table {
+                id: "b".into(),
+                name: "Reading".into(),
+                ..Table::default()
+            },
+            Table {
+                id: "c".into(),
+                name: "Dup".into(),
+                ..Table::default()
+            },
+            Table {
+                id: "d".into(),
+                name: "Dup".into(),
+                ..Table::default()
+            },
+        ];
+        assert_eq!(find_table(&tables, "a").unwrap().id, "a");
+        assert_eq!(find_table(&tables, "Reading").unwrap().id, "b");
+        assert!(find_table(&tables, "Dup").unwrap_err().0.contains("c, d"));
+        assert!(
+            find_table(&tables, "READING")
+                .unwrap_err()
+                .0
+                .contains("a, b")
+        );
+        assert!(find_table(&tables, "missing").is_err());
+    }
+
+    #[test]
     fn kamio_tools_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::open(dir.path()).unwrap();
@@ -400,19 +444,20 @@ mod tests {
             .create(&NotePath::new("Report.html").unwrap(), "<h1>Hi</h1>")
             .unwrap();
         let store = dir.path().join("client.json");
-        let table_all = r#"{"id":"t1","name":"Reading","count":0,"revision":1,"published":false,"tv_channel":4,"rows":[]}"#;
-        let table_single = r#"{"name":"Reading","count":0,"revision":1,"published":false,"tv_channel":4,"rows":[]}"#;
-        let table_all_with_one = r#"{"id":"t1","name":"Reading","count":1,"revision":2,"published":false,"tv_channel":4,"rows":[{"title":"Docs","target":"https://example.com","duration":95,"tags":["ref"],"unavailable":false,"created":55}]}"#;
-        let table_single_with_one = r#"{"name":"Reading","count":1,"revision":2,"published":false,"tv_channel":4,"rows":[{"title":"Docs","target":"https://example.com","duration":95,"tags":["ref"],"unavailable":false,"created":55}]}"#;
+        let table_all = r#"[{"id":"t1","name":"Reading","revision":1,"rows":[]}]"#;
+        let table_single = r#"{"name":"Reading","revision":1,"rows":[]}"#;
+        let table_all_with_one = r#"[{"id":"t1","name":"Reading","revision":2,"rows":[{"title":"Docs","target":"https://example.com","tags":["ref"],"created":55}]}]"#;
+        let table_single_with_one = r#"{"name":"Reading","revision":2,"rows":[{"title":"Docs","target":"https://example.com","tags":["ref"],"created":55}]}"#;
         let (server, handle) = serve(vec![
             (
                 "200 OK",
                 r#"{"id":"u1","name":"Ada","email":"a@b.c","admin":false,"paid":true}"#.into(),
             ),
-            ("200 OK", format!("[{table_all}]")),
+            ("200 OK", table_all.into()),
             ("200 OK", table_single_with_one.into()),
-            ("200 OK", format!("[{table_all_with_one}]")),
+            ("200 OK", table_all_with_one.into()),
             ("200 OK", table_single.into()),
+            ("200 OK", table_all.into()), // bad table lookup aborts before publish!
             (
                 "201 Created",
                 r#"{"filename":"abc.html","url":"https://kamio.ink/blob/abc.html"}"#.into(),
@@ -421,37 +466,40 @@ mod tests {
         std::fs::write(&store, format!(r#"{{"servers":{{"{server}":"sess"}}}}"#)).unwrap();
         let client = Client::new(&server, store);
 
-        let st = status(&client, &serde_json::Map::new()).unwrap().join("\n");
+        let st = status(&client, &Map::new()).unwrap().join("\n");
         assert!(st.contains("signed_in: true") && st.contains("Ada"));
-
-        let added = links_add(
-            &client,
-            json!({"table":"Reading","url":"https://example.com","title":"Docs","tags":["ref"]})
-                .as_object()
-                .unwrap(),
-        )
-        .unwrap()
-        .join("\n");
-        assert!(added.contains("Added https://example.com"));
-
-        let deleted = links_delete(
-            &client,
-            json!({"table":"t1","url":"https://example.com","created":55})
-                .as_object()
-                .unwrap(),
-        )
-        .unwrap()
-        .join("\n");
-        assert!(deleted.contains("Removed https://example.com"));
-
-        let pub_out = publish_page(
-            &vault,
-            &client,
-            json!({"note":"Report.html"}).as_object().unwrap(),
-        )
-        .unwrap()
-        .join("\n");
-        assert!(pub_out.contains("https://kamio.ink/blob/abc.html"));
+        assert!(links_add(&client, json!({"table":"Reading","url":"https://example.com","title":"Docs","tags":["ref"]}).as_object().unwrap()).unwrap().join("\n").contains("Added"));
+        assert!(
+            links_delete(
+                &client,
+                json!({"table":"t1","url":"https://example.com","created":55})
+                    .as_object()
+                    .unwrap()
+            )
+            .unwrap()
+            .join("\n")
+            .contains("Removed")
+        );
+        assert!(
+            publish_page(
+                &vault,
+                &client,
+                json!({"note":"Report.html","table":"Missing"})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            publish_page(
+                &vault,
+                &client,
+                json!({"note":"Report.html"}).as_object().unwrap()
+            )
+            .unwrap()
+            .join("\n")
+            .contains("https://kamio.ink/blob/abc.html")
+        );
         assert_eq!(vault.publications().unwrap().len(), 1);
         handle.join().unwrap();
     }
