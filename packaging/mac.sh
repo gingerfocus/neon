@@ -32,7 +32,7 @@ for size in 16 32 128 256 512; do
         pixels=$((size * scale))
         name=icon_${size}x$size
         [ $scale = 2 ] && name=$name@2x
-        sips -s format png -z $pixels $pixels packaging/icon.svg \
+        sips -s format png -z $pixels $pixels etc/branding/icon.svg \
             --out "$work/Neon.iconset/$name.png" >/dev/null
     done
 done

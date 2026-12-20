@@ -120,6 +120,10 @@ impl Render for Welcome {
             .text_color(theme.foreground)
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(gpui_kit::img("neon.svg").size(px(36.)))
                     .text_xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Where are your notes?"),

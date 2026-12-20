@@ -511,7 +511,14 @@ impl Workspace {
                             .gap_2()
                             .px_3()
                             .h(px(36.))
-                            .when(tab == &active, |d| d.bg(theme.background))
+                            .border_b_2()
+                            .border_color(gpui_kit::transparent_black())
+                            .text_color(theme.muted_foreground)
+                            .when(tab == &active, |d| {
+                                d.bg(theme.background)
+                                    .text_color(theme.foreground)
+                                    .border_color(theme.primary)
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("tab-{i}")))
