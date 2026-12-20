@@ -12,7 +12,12 @@ use serde_json::{Value, json};
 /// The binary as it runs for a user with this home folder.
 fn server(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_neon-mcp"));
-    command.env("HOME", home).env_remove("XDG_CONFIG_HOME");
+    command
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        // Where the account of whoever runs the tests would be found.
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("KAMIO_TOKEN");
     command
 }
 
@@ -163,6 +168,24 @@ fn it_serves_the_vault_saved_by_the_app_and_never_makes_one() {
         search(home.path()),
         ("Orbits.md:1: the moon".to_owned(), false)
     );
+}
+
+#[test]
+fn publish_without_an_account_saves_the_note_and_says_it_is_only_here() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = home.path().join("Notes");
+    let vault = Vault::open(&folder).unwrap();
+    choose(home.path(), &folder);
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "publish", "arguments":
+            {"title": "Report", "body": "Done.", "agent": "Claude"}}});
+    let output = run(home.path(), &[], format!("{call}\n").as_bytes());
+    let result = replies(&output)[0]["result"].clone();
+    assert_eq!(result["isError"], false);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("saved only on this computer"), "{text}");
+    assert!(text.contains("not signed in to Kamio"), "{text}");
+    assert_eq!(vault.inbox().unwrap().len(), 1);
 }
 
 #[test]

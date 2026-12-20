@@ -288,6 +288,19 @@ fn provenance_block<'a>(path: &NotePath, text: &'a str) -> Option<&'a str> {
     }
 }
 
+/// A document as it is sent to Kamio: without the provenance Neon wrote at its top, so
+/// its agent and sources are not uploaded. One that is not an asset is returned whole.
+pub fn document<'a>(path: &NotePath, text: &'a str) -> &'a str {
+    let Some(block) = provenance_block(path, text).filter(|block| is_asset_block(block)) else {
+        return text;
+    };
+    let body = &text[block.len()..];
+    match path.kind() {
+        Kind::Markdown => body.strip_prefix('\n').unwrap_or(body),
+        _ => body,
+    }
+}
+
 /// Whether a provenance block says `neon: asset`.
 fn is_asset_block(block: &str) -> bool {
     front_matter::scalar(block, "neon").as_deref() == Some("asset")

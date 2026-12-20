@@ -170,6 +170,9 @@ impl Viewer {
     /// Shows the file again if it changed. One that is gone stays on screen.
     pub fn check_disk(&mut self, cx: &mut Context<Self>) {
         self.load(cx);
+        if let Some(bar) = &self.bar {
+            bar.update(cx, PublishBar::check_private_copy);
+        }
     }
 
     /// Reads the file, and shows it once it is ready if it changed. One that is typeset

@@ -32,7 +32,7 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 pub const INSTRUCTIONS: &str = "Neon keeps the owner's notes as Markdown files that link to each other with [[Note name]]. \
 Search and read the existing notes on a subject before you write, so your work builds on them. \
 Link to existing notes with [[Note name]] or [[Note name|shown text]] instead of repeating what they say. \
-Publish a finished document, not a draft: it goes to the owner's inbox, and the owner decides where it is filed. \
+Publish a finished document, not a draft: it goes to the owner's inbox, with a private copy on their Kamio account if they are signed in, and the owner decides where it is filed. \
 To change work you published, update that asset rather than publishing a second version.";
 
 /// A JSON-RPC error, sent in place of a result.

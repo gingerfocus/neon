@@ -5,9 +5,10 @@
 
 use std::collections::HashMap;
 
+use neon_kamio::Client;
 use neon_vault::{
     Error as VaultError, Format, INBOX, Kind, Names, NewAsset, NotePath, Outgoing, Provenance,
-    Resolution, Revision, Vault,
+    Resolution, Revision, Vault, document,
 };
 use serde_json::{Map, Value, json};
 
@@ -87,13 +88,16 @@ pub fn definitions() -> Value {
             "publish",
             "Publish a document",
             "Publishes a finished document as a new note in the owner's inbox, where the owner decides \
-             where it goes. Publish finished work rather than drafts. Markdown is the normal choice. \
+             where it goes. If the owner is signed in to Kamio, a private copy that only they can open \
+             is uploaded there too; nothing becomes public. The result says whether that worked, and \
+             the note is saved either way. Publish finished work rather than drafts. Markdown is the normal choice. \
              Typst is for \
              papers with equations, figures or citations; it is shown through Typst's HTML output, so \
              write headings, text, math, tables, figures and images, not page layout. It can use files \
              in the vault by path, and @preview packages with their version. HTML is for pages that need graphics, charts or interaction; a page must be one \
              self-contained document, because it opens without network access: inline styles and \
-             scripts, images as data: URLs, no external files. Write body as Markdown without front \
+             scripts, images as data: URLs, no external files. Scripts do not run in the private copy, so put \
+             what matters in static content. Write body as Markdown without front \
              matter, and do not repeat the title as a heading; a Typst document has its own title. For a page, write the whole HTML \
              document, starting with <!DOCTYPE html>. Link to existing notes as [[Note name]] or \
              [[Note name|shown text]], and name the notes it was based on in sources; in a page \
@@ -106,12 +110,14 @@ pub fn definitions() -> Value {
                 "format": {"type": "string", "enum": ["markdown", "typst", "html"], "default": "markdown", "description": "markdown (the normal choice), typst for a paper, or html for a self-contained page."},
             }),
             &["title", "body", "agent"],
-            local_annotations(false, false, false),
+            annotations(false, false, false, true),
         ),
         tool(
             "update",
             "Update a document you published",
             "Replaces the body of a document you published, so the owner keeps one current version. \
+             If the owner is signed in to Kamio, the new version replaces the private copy there, which \
+             only they can open. \
              Pass the revision you last got from read, publish or update; if the note changed since, \
              the call fails and you must read it again. Write body as Markdown without front matter, \
              and do not repeat the title as a heading; links are [[Note name]] or [[Note name|shown text]]. \
@@ -122,7 +128,7 @@ pub fn definitions() -> Value {
                 "body": {"type": "string", "description": "The whole new body, in the format it was published in, without front matter or a title heading."},
             }),
             &["note", "revision", "body"],
-            local_annotations(false, true, false),
+            annotations(false, true, false, true),
         ),
     ];
     all.extend(crate::kamio::definitions());
@@ -186,8 +192,8 @@ pub fn call(vault: &Vault, name: &str, arguments: &Arguments) -> Option<Value> {
         "read" => read(vault, arguments),
         "links" => links(vault, arguments),
         "list" => list(vault, arguments),
-        "publish" => publish(vault, arguments),
-        "update" => update(vault, arguments),
+        "publish" => publish(vault, crate::kamio::default_client(), arguments),
+        "update" => update(vault, crate::kamio::default_client(), arguments),
         "kamio_publish_page" => crate::kamio::default_client()
             .and_then(|client| crate::kamio::publish_page(vault, &client, arguments)),
         _ => return None,
@@ -427,7 +433,11 @@ fn folder_line(path: &str, counts: &HashMap<&str, usize>) -> String {
     format!("{path} ({})", count(n, "note"))
 }
 
-fn publish(vault: &Vault, arguments: &Arguments) -> Outcome {
+pub(crate) fn publish(
+    vault: &Vault,
+    kamio: Result<Client, Failed>,
+    arguments: &Arguments,
+) -> Outcome {
     let args = Args::new(arguments, &["title", "body", "agent", "sources", "format"])?;
     let asset = NewAsset {
         format: format_of(&args)?,
@@ -437,12 +447,14 @@ fn publish(vault: &Vault, arguments: &Arguments) -> Outcome {
         sources: args.strings("sources")?,
     };
     let (path, revision) = vault.publish(&asset)?;
+    // Before the upload, since the owner may file the note during it.
+    let unresolved = unresolved_in(vault, &path)?;
     let mut lines = vec![
         format!("path: {path}"),
         format!("link: [[{}]]", path.name()),
         format!("revision: {revision}"),
+        crate::kamio::copy_privately(vault, kamio, &path, None),
     ];
-    let unresolved = unresolved_in(vault, &path)?;
     if !unresolved.is_empty() {
         lines.push("Unresolved:".into());
         lines.extend(capped(unresolved));
@@ -462,11 +474,17 @@ fn format_of(args: &Args<'_>) -> Result<Format, Failed> {
     }
 }
 
-fn update(vault: &Vault, arguments: &Arguments) -> Outcome {
+pub(crate) fn update(
+    vault: &Vault,
+    kamio: Result<Client, Failed>,
+    arguments: &Arguments,
+) -> Outcome {
     let args = Args::new(arguments, &["note", "revision", "body"])?;
     let path = resolve(vault, args.text("note")?)?;
     let base = parse_revision(args.text("revision")?)?;
     let body = args.text("body")?;
+    // Finds the private copy of a note that was moved outside Neon.
+    let before = Revision::of(document(&path, &vault.read(&path)?.text));
     let revision = vault
         .update_asset(&path, body, &base)
         .map_err(|error| match error {
@@ -480,8 +498,12 @@ fn update(vault: &Vault, arguments: &Arguments) -> Outcome {
             )),
             other => other.into(),
         })?;
-    let mut lines = vec![format!("path: {path}"), format!("revision: {revision}")];
     let unresolved = unresolved_in(vault, &path)?;
+    let mut lines = vec![
+        format!("path: {path}"),
+        format!("revision: {revision}"),
+        crate::kamio::copy_privately(vault, kamio, &path, Some(&before)),
+    ];
     if !unresolved.is_empty() {
         lines.push("Unresolved:".into());
         lines.extend(capped(unresolved));
@@ -675,7 +697,10 @@ mod tests {
                     tool["name"]
                 );
             }
-            let expected_open_world = tool["name"].as_str().unwrap().starts_with("kamio_");
+            // The inbox tools also put a private copy on Kamio.
+            let name = tool["name"].as_str().unwrap();
+            let expected_open_world =
+                name.starts_with("kamio_") || matches!(name, "publish" | "update");
             assert_eq!(
                 tool["annotations"]["openWorldHint"], expected_open_world,
                 "{}",

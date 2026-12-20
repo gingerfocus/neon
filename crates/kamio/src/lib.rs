@@ -1,12 +1,15 @@
 //! Talks to a Kamio account: auth, published pages, and Links bookmarks.
 //!
-//! Every page published is public: anyone with its address can read it. All calls
-//! wait for the network, so they must not run on the main thread.
+//! Every page published is public: anyone with its address can read it. A private file
+//! is not a page: see [`Client::put_private`]. All calls wait for the network, so they
+//! must not run on the main thread.
 
 mod links;
+mod private;
 mod store;
 
 pub use links::{LinkRow, Table};
+pub use private::{Audience, LinksFile};
 pub use store::{SessionMeta, User};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -1111,6 +1114,83 @@ mod tests {
             &reqs[1],
             &format!("Authorization: Bearer {SESSION}")
         ));
+    }
+
+    #[test]
+    fn private_files_are_uploaded_listed_and_deleted_through_links() {
+        let dir = tempdir().unwrap();
+        let file = r#"{"id":"file:a-1","name":"A b.md","size":1,"content_type":"text/plain","share":null,"public_path":null}"#;
+        let (url, handle) = serve(vec![
+            reply("200 OK", "", file),
+            reply(
+                "200 OK",
+                "",
+                r#"[{"id":"file:a","name":"a","share":null},
+                    {"id":"file:b","name":"b","share":"x","public_path":"/blob/b"},
+                    {"id":"file:c","name":"c","share":null,"visibility":"private"},
+                    {"id":"file:d","name":"d","share":null,"visibility":"organization"},
+                    {"id":"file:e","name":"e","share":null,"visibility":"friends"}]"#,
+            ),
+            reply("204 No Content", "", ""),
+            reply("404 Not Found", "", ""),
+            reply("409 Conflict", "", r#"{"error":"linked"}"#),
+        ]);
+        let client = signed_in_client(&url, &dir);
+        let file = client.put_private("A b.md", "text").unwrap();
+        assert_eq!(file.id, "file:a-1");
+        let audiences: Vec<_> = client
+            .links_files()
+            .unwrap()
+            .iter()
+            .map(LinksFile::audience)
+            .collect();
+        assert_eq!(
+            audiences,
+            [
+                Audience::Owner,
+                Audience::Public,
+                Audience::Owner,
+                Audience::Organization,
+                Audience::Unknown
+            ]
+        );
+        client.remove_private(&file.id).unwrap();
+        client.remove_private(&file.id).unwrap();
+        assert!(matches!(
+            client.remove_private(&file.id),
+            Err(Error::Conflict(_))
+        ));
+        assert!(client.remove_private("file:../blobs").is_err());
+        let reqs = handle.join().unwrap();
+        assert!(reqs[0].starts_with("PUT /api/v1/priv/links/blobs?name=A%20b%2Emd "));
+        assert!(has_header(
+            &reqs[0],
+            &format!("Authorization: Bearer {SESSION}")
+        ));
+        assert!(reqs[0].ends_with("\r\n\r\ntext"));
+        assert!(reqs[2].starts_with("DELETE /api/v1/priv/links/blobs/file%3Aa-1 "));
+    }
+
+    #[test]
+    fn an_upload_that_is_not_private_is_deleted_and_refused() {
+        let dir = tempdir().unwrap();
+        let shared = r#"{"id":"file:a","name":"a","share":"x","public_path":"/blob/a"}"#;
+        let (url, handle) = serve(vec![
+            reply("200 OK", "", shared),
+            reply("204 No Content", "", ""),
+            reply("200 OK", "", shared),
+            reply("500 Internal Server Error", "", ""),
+        ]);
+        let client = signed_in_client(&url, &dir);
+        let refused = client.put_private("a", "text").unwrap_err().to_string();
+        assert!(refused.contains("Neon deleted it"), "{refused}");
+        let left = client.put_private("a", "text").unwrap_err().to_string();
+        assert!(
+            left.contains("file:a is not private, and deleting it failed"),
+            "{left}"
+        );
+        let reqs = handle.join().unwrap();
+        assert!(reqs[1].starts_with("DELETE /api/v1/priv/links/blobs/file%3Aa "));
     }
 
     #[test]

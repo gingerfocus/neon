@@ -23,7 +23,7 @@ use gpui_kit::{
     px, size,
 };
 use neon_kamio::{Client, ConnectRequest, SessionMeta, same_origin};
-use neon_vault::{Error, FolderPath, Kind, NotePath};
+use neon_vault::{Error, FolderPath, Kind, NotePath, PrivateCopy};
 use notify::RecommendedWatcher;
 
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
     library::{Contents, Library},
     look,
     pane::{Pane, PaneEvent, Save},
-    publications::{Action, Publications},
+    publications::{self, Action, Publications},
     settings::Settings,
     settings_page::{self, SettingsPage},
     sidebar::{Item, Sidebar, SidebarEvent},
@@ -1284,6 +1284,25 @@ impl Workspace {
         self.reload(window, cx);
     }
 
+    fn delete_copies(
+        &mut self,
+        copies: Vec<PrivateCopy>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vault = self.library.read(cx).vault().clone();
+        let client = self.kamio_client();
+        let job = cx
+            .background_executor()
+            .spawn(async move { publications::delete_copies(&vault, client.as_ref(), &copies) });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Some(message) = job.await {
+                cx.update(|window, cx| notice(message, window, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     /// Deletes, after asking if that takes notes the user may not have in mind.
     fn ask_delete(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         let Item::Folder(folder) = item else {
@@ -1332,8 +1351,17 @@ impl Workspace {
         if let Err(error) = (self.trash)(&self.file(item, cx)) {
             return notice(format!("Could not delete it: {error}"), window, cx);
         }
-        // Only matters if a new page takes the same path, so a failure is not shown.
-        let _ = self.library.read(cx).vault().pages_deleted(deletes);
+        // The private copies on Kamio go too.
+        let (copies, kept) = self.library.read(cx).vault().pages_deleted(deletes);
+        if !copies.is_empty() {
+            self.delete_copies(copies, window, cx);
+        }
+        if let Err(error) = kept {
+            let message = format!(
+                "Moved to the Trash, but Neon could not update its records of publications and private copies: {error}"
+            );
+            notice(message, window, cx);
+        }
         self.for_viewers(cx, |viewer, window, cx| {
             if deletes(viewer.path()) {
                 viewer.close(window, cx);

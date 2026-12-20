@@ -14,11 +14,11 @@ use gpui_kit::{
 };
 use neon::release_bar::{Steps, UpdateBar};
 use neon::{
-    library::Library, publish::PublishBar, settings::Settings, skills::SkillsPage, web::Page,
-    welcome::Welcome, workspace::Workspace,
+    library::Library, publications::Publications, publish::PublishBar, settings::Settings,
+    skills::SkillsPage, web::Page, welcome::Welcome, workspace::Workspace,
 };
 use neon_kamio::Client;
-use neon_vault::{Address, Format, NewAsset, NotePath, Revision, Vault};
+use neon_vault::{Address, Format, NewAsset, NotePath, PrivateCopy, Revision, Vault};
 
 const REPORT: &str = "The transfer from [[Two bodies]] holds to about 0.1 % once the
 burn is split, which agrees with [[Launch window]]. The drag term is
@@ -164,6 +164,23 @@ $ v = sqrt(mu / r) $
         let to = folder.join(format!("{name}.png"));
         publish_bar(&mut cx, &vault, &report, signing_in, &to);
     }
+    let copy = PrivateCopy {
+        server: "http://127.0.0.1:9".into(),
+        id: "file:1".into(),
+        name: "Results.html".into(),
+        text: Revision::of("<html>"),
+    };
+    let results = NotePath::new("Inbox/Results.html").unwrap();
+    vault.create(&results, "<html>").unwrap();
+    vault.keep_first_private(&results, copy).unwrap();
+    publish_bar(
+        &mut cx,
+        &vault,
+        &results,
+        false,
+        &folder.join("private.png"),
+    );
+    publications(&mut cx, &vault, &folder.join("publications.png"));
     skills(&mut cx, dir.path(), folder);
     for (mode, name) in [
         (ThemeMode::Light, "settings"),
@@ -216,6 +233,28 @@ fn publish_bar(
     }
     cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
         .unwrap();
+    cx.capture_screenshot(handle.into())
+        .unwrap()
+        .save(to)
+        .unwrap();
+    println!("wrote {}", to.display());
+}
+
+/// The inbox next to Kamio. Without an account, it never asks the server.
+fn publications(cx: &mut HeadlessAppContext, vault: &Vault, to: &Path) {
+    let client = Client::new("http://127.0.0.1:9", vault.root().join("no-account.json"));
+    let handle = cx
+        .open_window(size(px(850.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut page = Publications::new(vault.clone());
+                page.set_client(Some(client), cx);
+                page.load_local(cx);
+                page
+            });
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
     cx.capture_screenshot(handle.into())
         .unwrap()
         .save(to)
