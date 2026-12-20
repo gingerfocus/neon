@@ -32,7 +32,9 @@ ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 # Compiles shaders at launch, so building does not need the full Xcode.
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
-# Shows web pages with the system's WebKit.
+
+# Shows web pages with the system's web view (WebKit on macOS, WebKitGTK on Linux).
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 gpui-webview = "=1.0.0"
 wry = { version = "0.57.3", default-features = false }
 

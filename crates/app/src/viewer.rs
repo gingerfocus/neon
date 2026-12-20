@@ -5,7 +5,10 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, PromptLevel, Render,
-    SharedString, Task, WeakEntity, Window, component::ActiveTheme as _, div, prelude::*,
+    SharedString, Subscription, Task, WeakEntity, Window,
+    component::{ActiveTheme as _, Theme},
+    div,
+    prelude::*,
 };
 use neon_kamio::Client;
 use neon_latex::Typesetter;
@@ -22,7 +25,7 @@ gpui_kit::actions!(neon, [CloseWindow]);
 /// The longest address shown when asking whether to open it.
 const LONGEST_ADDRESS: usize = 300;
 
-/// How long AppKit gets to take a page out of its window.
+/// How long the platform gets to take a page out of its window.
 const LETTING_GO: Duration = Duration::from_millis(50);
 
 pub struct Viewer {
@@ -33,7 +36,7 @@ pub struct Viewer {
     /// The file as it was when last read, so one that is untouched is not read again.
     stamp: Option<Stamp>,
     page: Page,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     view: Option<Entity<gpui_webview::WebView>>,
     problem: Option<SharedString>,
     /// Typesets a Typst or LaTeX document off the main thread.
@@ -46,6 +49,8 @@ pub struct Viewer {
     embedded: bool,
     focus: FocusHandle,
     _links: Task<()>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _theme: Option<Subscription>,
 }
 
 impl Viewer {
@@ -82,7 +87,7 @@ impl Viewer {
             vault,
             path,
             page,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             view: None,
             problem: None,
             typesetting: Task::ready(()),
@@ -91,6 +96,8 @@ impl Viewer {
             embedded,
             focus: cx.focus_handle(),
             _links: asking,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _theme: None,
         };
         if !embedded {
             let closing = cx.weak_entity();
@@ -110,9 +117,9 @@ impl Viewer {
     /// Closes the window, once nothing in it holds the web view: that must not
     /// outlive the window it is in.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(view) = self.view.take() {
-            view.read(cx).raw().focus_parent().ok();
+            view.read(cx).set_visible(false).ok();
         }
         cx.notify();
         cx.spawn_in(window, async move |_, cx| {
@@ -125,11 +132,11 @@ impl Viewer {
     }
 
     pub fn set_visible(&self, visible: bool, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(view) = &self.view {
             view.read(cx).set_visible(visible).ok();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = (visible, cx);
     }
 
@@ -180,6 +187,7 @@ impl Viewer {
         }
         let (vault, path) = (self.vault.clone(), self.path.clone());
         let typeset = if path.kind() == Kind::Latex {
+            #[cfg(target_os = "macos")]
             if self.shown.is_none() && self.problem.is_none() {
                 // The first time takes a few seconds, or a minute if TeX fetches packages.
                 self.problem = Some("Typesetting…".into());
@@ -207,7 +215,7 @@ impl Viewer {
         if self.take(content) {
             // Its text may be newer than what is on Kamio.
             self.refresh_bar(cx);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(view) = &self.view
                 && let Err(error) = view.read(cx).raw().reload()
             {
@@ -251,7 +259,7 @@ impl Viewer {
         Ok((Content::Html(page(&file.text).into()), file.revision))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn show(
         &mut self,
         links: futures_channel::mpsc::UnboundedSender<String>,
@@ -264,23 +272,41 @@ impl Viewer {
         }
         match web::view(self.page.clone(), links, window, cx) {
             Ok(view) => {
+                let theme = if cx.theme().mode.is_dark() {
+                    wry::Theme::Dark
+                } else {
+                    wry::Theme::Light
+                };
+                view.set_theme(theme).ok();
                 // The page takes the keys, so that it scrolls without a click first.
-                view.raw().focus().ok();
+                view.focus().ok();
                 self.focus = view.focus_handle(cx);
-                self.view = Some(cx.new(|_| view));
+                let entity = cx.new(|_| view);
+                let weak = entity.downgrade();
+                self._theme = Some(cx.observe_global::<Theme>(move |_, cx| {
+                    if let Some(view) = weak.upgrade() {
+                        let theme = if cx.theme().mode.is_dark() {
+                            wry::Theme::Dark
+                        } else {
+                            wry::Theme::Light
+                        };
+                        view.read(cx).set_theme(theme).ok();
+                    }
+                }));
+                self.view = Some(entity);
             }
             Err(error) => self.problem = Some(format!("Could not show it: {error}").into()),
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn show(
         &mut self,
         _: futures_channel::mpsc::UnboundedSender<String>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        self.problem = Some("Neon shows web pages and PDFs only on a Mac for now.".into());
+        self.problem = Some("Neon shows web pages and PDFs only on macOS and Linux for now.".into());
     }
 
     /// The page on screen and the message above it.
@@ -290,12 +316,12 @@ impl Viewer {
         (self.page.text().to_string(), problem)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn view_is_missing(&self) -> bool {
         self.view.is_none()
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn view_is_missing(&self) -> bool {
         true
     }
@@ -363,7 +389,7 @@ impl Render for Viewer {
                     .clone()
                     .map(|problem| div().flex_none().p_4().text_sm().child(problem)),
             );
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let shown = shown.children(
             self.view
                 .clone()

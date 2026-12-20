@@ -87,6 +87,15 @@ struct ActiveWorkspace {
 }
 impl Global for ActiveWorkspace {}
 
+#[derive(Default)]
+struct PendingDeepLinks(Vec<String>);
+impl Global for PendingDeepLinks {}
+
+#[cfg(target_os = "linux")]
+struct IpcGuard(#[allow(dead_code)] crate::instance::Guard);
+#[cfg(target_os = "linux")]
+impl Global for IpcGuard {}
+
 pub struct Workspace {
     library: Entity<Library>,
     sidebar: Entity<Sidebar>,
@@ -1589,11 +1598,25 @@ fn tidy(name: &str) -> Option<String> {
 
 /// Opens the vault in a window, or asks for one if there is none, and runs until the user quits.
 pub fn run(settings: Settings) -> neon_vault::Result<()> {
+    run_with_urls(settings, Vec::new())
+}
+
+/// Opens the vault and dispatches any `neon://` links passed at startup.
+pub fn run_with_urls(settings: Settings, initial_urls: Vec<String>) -> neon_vault::Result<()> {
     let library = settings
         .vault()
         .map(|folder| Library::open(&folder))
         .transpose()?;
     let (url_tx, url_rx) = unbounded::<String>();
+    for url in initial_urls {
+        let _ = url_tx.unbounded_send(url);
+    }
+    #[cfg(target_os = "linux")]
+    let _ipc = crate::instance::listen(url_tx.clone());
+    #[cfg(target_os = "linux")]
+    let app = gpui_kit::platform::linux(gpui_kit::WindowingModes::X11)
+        .with_assets(crate::look::Assets);
+    #[cfg(not(target_os = "linux"))]
     let app = gpui_kit::application().with_assets(crate::look::Assets);
     app.on_open_urls(move |urls| {
         for url in urls {
@@ -1601,12 +1624,20 @@ pub fn run(settings: Settings) -> neon_vault::Result<()> {
         }
     });
     app.run(move |cx: &mut App| {
+        #[cfg(target_os = "linux")]
+        if let Some(guard) = _ipc {
+            cx.set_global(IpcGuard(guard));
+        }
         crate::look::init(cx);
         cx.spawn(async move |cx| {
             let mut rx = url_rx;
             while let Some(url) = rx.next().await {
                 cx.update(|cx| {
                     let Some(active) = cx.try_global::<ActiveWorkspace>() else {
+                        if cx.try_global::<PendingDeepLinks>().is_none() {
+                            cx.set_global(PendingDeepLinks::default());
+                        }
+                        cx.global_mut::<PendingDeepLinks>().0.push(url);
                         return;
                     };
                     let (handle, weak) = (active.window, active.workspace.clone());
@@ -1619,19 +1650,33 @@ pub fn run(settings: Settings) -> neon_vault::Result<()> {
             }
         })
         .detach();
-        cx.bind_keys([
-            KeyBinding::new("cmd-n", NewNote, None),
-            KeyBinding::new("cmd-o", OpenVault, None),
-            KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("cmd-h", Hide, None),
-            KeyBinding::new("alt-cmd-h", HideOthers, None),
-            KeyBinding::new("cmd-m", Minimize, None),
-            KeyBinding::new("cmd-shift-e", SwitchSide, None),
-            KeyBinding::new("ctrl-cmd-left", Back, None),
-            KeyBinding::new("ctrl-cmd-right", Forward, None),
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-w", CloseWindow, None),
-        ]);
+        let mut bindings = if cfg!(target_os = "macos") {
+            vec![
+                KeyBinding::new("cmd-n", NewNote, None),
+                KeyBinding::new("cmd-o", OpenVault, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
+                KeyBinding::new("cmd-h", Hide, None),
+                KeyBinding::new("alt-cmd-h", HideOthers, None),
+                KeyBinding::new("cmd-m", Minimize, None),
+                KeyBinding::new("cmd-shift-e", SwitchSide, None),
+                KeyBinding::new("ctrl-cmd-left", Back, None),
+                KeyBinding::new("ctrl-cmd-right", Forward, None),
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-w", CloseWindow, None),
+            ]
+        } else {
+            vec![
+                KeyBinding::new("ctrl-n", NewNote, None),
+                KeyBinding::new("ctrl-shift-o", OpenVault, None),
+                KeyBinding::new("ctrl-,", OpenSettings, None),
+                KeyBinding::new("ctrl-shift-e", SwitchSide, None),
+                KeyBinding::new("alt-left", Back, None),
+                KeyBinding::new("alt-right", Forward, None),
+                KeyBinding::new("ctrl-q", Quit, None),
+                KeyBinding::new("ctrl-w", CloseWindow, None),
+            ]
+        };
+        cx.bind_keys(bindings.drain(..));
         cx.set_menus(menus(&settings));
         match library {
             Some(library) => show(library, settings, cx),
@@ -1716,6 +1761,12 @@ fn open(
         window: window.window_handle(),
         workspace: workspace.downgrade(),
     });
+    if let Some(pending) = cx.try_global::<PendingDeepLinks>().map(|p| p.0.clone()) {
+        cx.remove_global::<PendingDeepLinks>();
+        for url in pending {
+            workspace.update(cx, |ws, cx| ws.handle_deep_link(&url, window, cx));
+        }
+    }
     let closing = workspace.downgrade();
     window.on_window_should_close(cx, move |window, cx| {
         closing
@@ -1737,18 +1788,21 @@ fn open(
 }
 
 fn menus(settings: &Settings) -> Vec<Menu> {
+    let mut app_items = vec![
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::action("Check for Updates…", CheckForUpdates),
+        MenuItem::action("Check Every Day", ToggleUpdates).checked(settings.updates()),
+        MenuItem::separator(),
+    ];
+    if cfg!(target_os = "macos") {
+        app_items.push(MenuItem::action("Hide Neon", Hide));
+        app_items.push(MenuItem::action("Hide Others", HideOthers));
+        app_items.push(MenuItem::separator());
+    }
+    app_items.push(MenuItem::action("Quit Neon", Quit));
     vec![
-        Menu::new("Neon").items([
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action("Check for Updates…", CheckForUpdates),
-            MenuItem::action("Check Every Day", ToggleUpdates).checked(settings.updates()),
-            MenuItem::separator(),
-            MenuItem::action("Hide Neon", Hide),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::separator(),
-            MenuItem::action("Quit Neon", Quit),
-        ]),
+        Menu::new("Neon").items(app_items),
         Menu::new("File").items([
             MenuItem::action("New Note", NewNote),
             MenuItem::action("Open Vault…", OpenVault),
@@ -2069,7 +2123,16 @@ mod tests {
         fixture.run(cx, |workspace, window, cx| {
             workspace.visit(&note("A.md"), window, cx);
         });
-        fixture.act(cx, |window, cx| window.press("cmd-enter", cx));
+        fixture.act(cx, |window, cx| {
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-enter"
+                } else {
+                    "ctrl-enter"
+                },
+                cx,
+            )
+        });
         fixture.act(cx, |window, cx| window.click("note:Report.html", cx));
         fixture.run(cx, |workspace, window, cx| {
             workspace.visit(&note("Other.html"), window, cx);
@@ -2129,7 +2192,16 @@ mod tests {
         fixture.run(cx, |workspace, window, cx| {
             workspace.visit(&note("Projects/P/A.md"), window, cx);
         });
-        fixture.act(cx, |window, cx| window.press("cmd-enter", cx));
+        fixture.act(cx, |window, cx| {
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-enter"
+                } else {
+                    "ctrl-enter"
+                },
+                cx,
+            )
+        });
         assert_eq!(fixture.open_note(cx).unwrap(), "Projects/P/New idea.md");
         assert_eq!(fixture.read("Projects/P/New idea.md"), "");
     }
@@ -2270,7 +2342,16 @@ mod tests {
         fixture.run(cx, |workspace, window, cx| {
             workspace.visit(&note("A.md"), window, cx);
         });
-        fixture.act(cx, |window, cx| window.press("cmd-enter", cx));
+        fixture.act(cx, |window, cx| {
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-enter"
+                } else {
+                    "ctrl-enter"
+                },
+                cx,
+            )
+        });
         let windows = cx.windows();
         assert_eq!(windows.len(), 2);
         assert_eq!(fixture.open_note(cx).unwrap(), "A.md");

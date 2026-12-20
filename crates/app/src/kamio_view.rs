@@ -1,6 +1,6 @@
 //! Live session-aware WebView tab for Kamio (separate from sandboxed `neon-page://`).
 //!
-//! A top-level `WKWebView` is not an iframe, so Kamio's `X-Frame-Options: DENY`
+//! A top-level web view is not an iframe, so Kamio's `X-Frame-Options: DENY`
 //! and `frame-ancestors 'none'` do not block it. External hosts open in the browser.
 
 use gpui_kit::{
@@ -15,10 +15,10 @@ use gpui_kit::{
 };
 use neon_kamio::{Client, same_origin};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use {
     futures_util::StreamExt as _,
-    gpui_kit::{Entity, Task},
+    gpui_kit::{Entity, Subscription, Task, component::Theme},
 };
 
 pub enum Action {
@@ -31,10 +31,12 @@ pub struct KamioView {
     current_url: String,
     title: Option<SharedString>,
     problem: Option<SharedString>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     view: Option<Entity<gpui_webview::WebView>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     _events: Vec<Task<()>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _theme: Option<Subscription>,
 }
 
 impl EventEmitter<Action> for KamioView {}
@@ -67,10 +69,12 @@ impl KamioView {
             current_url: initial_url.clone(),
             title: None,
             problem: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             view: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             _events: Vec::new(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _theme: None,
         };
         this.mount(client, &initial_url, window, cx);
         this
@@ -83,7 +87,7 @@ impl KamioView {
         };
         self.current_url = target.clone();
         self.problem = None;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(view) = &self.view {
             let handle = view.read(cx).handle();
             let token = client.and_then(|c| c.session_token().ok().flatten());
@@ -98,23 +102,23 @@ impl KamioView {
             })
             .detach();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = client;
         cx.notify();
     }
 
     pub fn set_visible(&self, visible: bool, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(view) = &self.view {
             view.read(cx).set_visible(visible).ok();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = (visible, cx);
     }
 
     /// Removes the `auth_token` cookie from the WebView store (outside any `App` borrow).
     pub fn clear_session(&self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(view) = &self.view {
             let handle = view.read(cx).handle();
             let server = self.server.clone();
@@ -125,12 +129,12 @@ impl KamioView {
             })
             .detach();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = cx;
     }
 
     pub fn sync_session(&self, client: &Client, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(view) = &self.view {
             let handle = view.read(cx).handle();
             let server = self.server.clone();
@@ -152,11 +156,11 @@ impl KamioView {
             })
             .detach();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = (client, cx);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn mount(
         &mut self,
         client: Option<&Client>,
@@ -198,11 +202,29 @@ impl KamioView {
 
         match gpui_webview::WebView::build(builder, window, cx) {
             Ok(view) => {
+                let theme = if cx.theme().mode.is_dark() {
+                    wry::Theme::Dark
+                } else {
+                    wry::Theme::Light
+                };
+                view.set_theme(theme).ok();
                 let handle = view.handle();
                 let server = self.server.clone();
                 let token = client.and_then(|c| c.session_token().ok().flatten());
                 let target = initial_url.to_string();
-                self.view = Some(cx.new(|_| view));
+                let entity = cx.new(|_| view);
+                let weak = entity.downgrade();
+                self._theme = Some(cx.observe_global::<Theme>(move |_, cx| {
+                    if let Some(view) = weak.upgrade() {
+                        let theme = if cx.theme().mode.is_dark() {
+                            wry::Theme::Dark
+                        } else {
+                            wry::Theme::Light
+                        };
+                        view.read(cx).set_theme(theme).ok();
+                    }
+                }));
+                self.view = Some(entity);
                 // Set cookie before first load, outside GPUI's App borrow.
                 cx.spawn_in(window, async move |this, cx| {
                     if let Err(err) = sync_and_load(&handle, &server, token, &target) {
@@ -243,20 +265,20 @@ impl KamioView {
         self._events = vec![nav_task, title_task];
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn mount(&mut self, _: Option<&Client>, _: &str, _: &mut Window, _: &mut Context<Self>) {
-        self.problem = Some("Embedded Kamio view is available only on macOS for now.".into());
+        self.problem = Some("Embedded Kamio view is available only on macOS and Linux for now.".into());
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn forward_url(url: &str, tx: &futures_channel::mpsc::UnboundedSender<String>) {
     if url.starts_with("neon://") || url.starts_with("https://") || url.starts_with("http://") {
         tx.unbounded_send(url.to_string()).ok();
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn sync_and_load(
     handle: &gpui_webview::WebViewHandle,
     server: &str,
@@ -271,14 +293,19 @@ fn sync_and_load(
     handle.raw().load_url(target)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn build_cookie(server: &str, value: &str) -> Option<wry::cookie::Cookie<'static>> {
     let rest = server.split_once("://")?.1;
     let authority = rest.split('/').next()?;
-    let host = authority.split(':').next().unwrap_or(authority);
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let addr = after_open.split(']').next()?;
+        format!("[{addr}]")
+    } else {
+        authority.split(':').next().unwrap_or(authority).to_string()
+    };
     Some(
         wry::cookie::Cookie::build(("auth_token", value.to_string()))
-            .domain(host.to_string())
+            .domain(host)
             .path("/")
             .http_only(true)
             .secure(server.starts_with("https://"))
@@ -342,7 +369,7 @@ impl Render for KamioView {
                     .outline()
                     .label("Reload")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         if let Some(view) = &this.view {
                             view.read(cx).raw().reload().ok();
                         }
@@ -355,13 +382,13 @@ impl Render for KamioView {
                     .ghost()
                     .label("Browser")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         let url = this
                             .view
                             .as_ref()
                             .and_then(|v| v.read(cx).raw().url().ok())
                             .unwrap_or_else(|| this.current_url.clone());
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                         let url = this.current_url.clone();
                         cx.open_url(&url);
                     })),
@@ -391,7 +418,7 @@ impl Render for KamioView {
                     .child(problem.clone()),
             );
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(view) = &self.view {
             root = root.child(div().flex_1().min_h_0().child(view.clone()));
         }
