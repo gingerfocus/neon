@@ -21,7 +21,18 @@ pub fn watch(root: &Path) -> notify::Result<(RecommendedWatcher, UnboundedReceiv
 
 fn matters(root: &Path, event: &Event) -> bool {
     !matches!(event.kind, EventKind::Access(_))
-        && (event.paths.is_empty() || event.paths.iter().any(|path| is_visible(root, path)))
+        && (event.paths.is_empty()
+            || event
+                .paths
+                .iter()
+                .any(|path| is_visible(root, path) || is_copies(root, path)))
+}
+
+/// Whether this is the list of private copies on Kamio. An agent's upload ends after
+/// its note is written, and only this file tells.
+fn is_copies(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(|inside| inside == Path::new(".neon/private.json"))
 }
 
 /// Whether no part of the path below the root is hidden. Neon's own lock and
@@ -60,6 +71,8 @@ mod tests {
         let event = |path: &str| Event::new(EventKind::Any).add_path(root.join(path));
         assert!(matters(root, &event("Inbox/A.md")));
         assert!(!matters(root, &event(".neon/lock")));
+        assert!(!matters(root, &event(".neon/published.json")));
+        assert!(matters(root, &event(".neon/private.json")));
         assert!(!matters(root, &event("Projects/.DS_Store")));
         assert!(matters(root, &Event::new(EventKind::Any)));
     }

@@ -14,16 +14,18 @@ mod inbox;
 mod index;
 mod link;
 mod path;
+mod private;
 mod published;
 mod vault;
 
 pub use arrange::Moved;
 pub use chosen::{chosen_kamio_server, chosen_vault, settings_file};
 pub use error::{Error, Result};
-pub use inbox::{Format, INBOX, InboxItem, NewAsset, Provenance, page};
+pub use inbox::{Format, INBOX, InboxItem, NewAsset, Provenance, document, page};
 pub use index::{Backlink, Hit, Index, Names, Outgoing, Resolution, search};
 pub use link::{Link, links};
 pub use path::{FolderPath, Kind, NotePath};
+pub use private::{PrivateCopy, PrivateRecord};
 pub use published::{Address, Record as Publication};
 pub use vault::{Note, Revision, Stamp, Vault};
 

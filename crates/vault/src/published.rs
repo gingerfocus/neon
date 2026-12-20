@@ -8,7 +8,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
-    NotePath, Result, Revision, Vault,
+    NotePath, PrivateCopy, Result, Revision, Vault,
     vault::{io_at, refuse_symlink},
 };
 
@@ -77,28 +77,52 @@ impl Vault {
         self.change_records(|records| records.retain(|record| record.address.name != name))
     }
 
-    /// Keeps the addresses of deleted pages apart from any new page at their paths.
-    pub fn pages_deleted(&self, deleted: impl Fn(&NotePath) -> bool) -> Result<()> {
-        self.change_records(|records| {
-            for record in records {
-                record.page.take_if(|page| deleted(page));
-            }
-        })
+    /// Keeps the addresses and private copies of deleted pages apart from any new page
+    /// at their paths. Returns the private copies of those pages, for the caller to
+    /// delete from Kamio: they stay remembered until [`Vault::drop_private`].
+    pub fn pages_deleted(&self, deleted: impl Fn(&NotePath) -> bool) -> Result<Vec<PrivateCopy>> {
+        let _lock = self.lock()?;
+        let copies = self.private_records().map(|records| {
+            records
+                .into_iter()
+                .filter(|record| record.page.as_ref().is_some_and(&deleted))
+                .map(|record| record.copy)
+                .collect()
+        });
+        let followed = self.follow_locked(|page| {
+            page.take_if(|page| deleted(page));
+        });
+        let copies = copies?;
+        followed.map(|()| copies)
     }
 
     /// Follows pages that moved, old path then new. The caller must hold the lock.
     pub(crate) fn pages_moved_locked(&self, moved: &[(NotePath, NotePath)]) -> Result<()> {
-        self.change_records_locked(|records| {
-            for record in records {
-                let Some(page) = &record.page else { continue };
-                if let Some((_, to)) = moved.iter().find(|(from, _)| from == page) {
-                    record.page = Some(to.clone());
-                } else if moved.iter().any(|(_, to)| to == page) {
-                    // The page that was there is gone, or nothing could move there.
-                    record.page = None;
-                }
+        self.follow_locked(|known| {
+            let Some(page) = known else { return };
+            if let Some((_, to)) = moved.iter().find(|(from, _)| from == page) {
+                *known = Some(to.clone());
+            } else if moved.iter().any(|(_, to)| to == page) {
+                // The page that was there is gone, or nothing could move there.
+                *known = None;
             }
         })
+    }
+
+    /// Changes the page of every record of both kinds. One damaged file does not keep
+    /// the other from being changed.
+    fn follow_locked(&self, change: impl Fn(&mut Option<NotePath>)) -> Result<()> {
+        let public = self.change_records_locked(|records| {
+            records
+                .iter_mut()
+                .for_each(|record| change(&mut record.page));
+        });
+        let private = self.change_private_locked(|records| {
+            records
+                .iter_mut()
+                .for_each(|record| change(&mut record.page));
+        });
+        public.and(private)
     }
 
     fn change_records(&self, change: impl FnOnce(&mut Vec<Record>)) -> Result<()> {
@@ -107,21 +131,41 @@ impl Vault {
     }
 
     fn change_records_locked(&self, change: impl FnOnce(&mut Vec<Record>)) -> Result<()> {
-        let mut records = self.publications()?;
+        self.change_records_in(FILE, from_json, to_json, change)
+    }
+
+    /// All saved publications, including those whose source was deleted.
+    pub fn publications(&self) -> Result<Vec<Record>> {
+        self.read_records(FILE, from_json)
+    }
+
+    /// Changes a list of records in `.neon`. The caller must hold the lock.
+    pub(crate) fn change_records_in<T>(
+        &self,
+        file: &str,
+        from_json: impl Fn(&Value) -> Option<T>,
+        to_json: impl Fn(&[T]) -> Value,
+        change: impl FnOnce(&mut Vec<T>),
+    ) -> Result<()> {
+        let mut records = self.read_records(file, from_json)?;
         let before = to_json(&records);
         change(&mut records);
         let after = to_json(&records);
         if before == after {
             return Ok(());
         }
-        self.write_hidden(FILE, &format!("{after:#}\n"))
+        self.write_hidden(file, &format!("{after:#}\n"))
     }
 
-    /// All saved publications, including those whose source was deleted.
-    pub fn publications(&self) -> Result<Vec<Record>> {
+    /// Reads a list of records in `.neon`. One that was never written is empty.
+    pub(crate) fn read_records<T>(
+        &self,
+        file: &str,
+        from_json: impl Fn(&Value) -> Option<T>,
+    ) -> Result<Vec<T>> {
         let dir = self.root().join(".neon");
         refuse_symlink(&dir)?;
-        let file = dir.join(FILE);
+        let file = dir.join(file);
         refuse_symlink(&file)?;
         let bytes = match fs::read(&file) {
             Ok(bytes) => bytes,
@@ -133,7 +177,7 @@ impl Vault {
             .ok()
             .as_ref()
             .and_then(Value::as_array)
-            .and_then(|records| records.iter().map(from_json).collect())
+            .and_then(|records| records.iter().map(&from_json).collect())
             .ok_or_else(|| io_at(&file)(io::Error::from(ErrorKind::InvalidData)))
     }
 }
@@ -141,7 +185,7 @@ impl Vault {
 fn to_json(records: &[Record]) -> Value {
     let record = |record: &Record| {
         json!({
-            "page": record.page.as_ref().map(NotePath::as_str),
+            "page": page_json(record.page.as_ref()),
             "name": record.address.name,
             "url": record.address.url,
             "sha256": record.address.text.as_str(),
@@ -153,16 +197,25 @@ fn to_json(records: &[Record]) -> Value {
 fn from_json(value: &Value) -> Option<Record> {
     let text = |key| value.get(key).and_then(Value::as_str);
     Some(Record {
-        page: match value.get("page")? {
-            Value::Null => None,
-            page => Some(NotePath::new(page.as_str()?).ok()?),
-        },
+        page: page_from(value)?,
         address: Address {
             name: text("name")?.to_owned(),
             // The app opens it, so it must lead to https or a loopback Kamio server.
             url: text("url").filter(|url| allowed_url(url))?.to_owned(),
             text: Revision::from_hex(text("sha256")?),
         },
+    })
+}
+
+pub(crate) fn page_json(page: Option<&NotePath>) -> Value {
+    page.map(NotePath::as_str).into()
+}
+
+/// The page a record is of, or `None` if the record is damaged.
+pub(crate) fn page_from(record: &Value) -> Option<Option<NotePath>> {
+    Some(match record.get("page")? {
+        Value::Null => None,
+        page => Some(NotePath::new(page.as_str()?).ok()?),
     })
 }
 

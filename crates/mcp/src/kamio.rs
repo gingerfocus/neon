@@ -1,9 +1,10 @@
-//! Kamio MCP tools: account status, Links bookmarks, and publishing HTML pages.
+//! Kamio MCP tools: account status, Links bookmarks, and publishing HTML pages. Also
+//! the private copy that goes with what an agent puts in the inbox.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use neon_kamio::{Client, LinkRow, Table};
-use neon_vault::{Address, NotePath, Revision, Vault, page};
+use neon_vault::{Address, NotePath, PrivateCopy, Revision, Vault, document, page};
 use serde_json::{Map, Value, json};
 
 use crate::tools::{Args, Failed, Outcome, annotations, resolve, tool};
@@ -77,6 +78,10 @@ pub fn definitions() -> Vec<Value> {
 }
 
 pub fn default_client() -> Result<Client, Failed> {
+    // Tests must not find the user's account.
+    if cfg!(test) {
+        return Err(Failed("there is no Kamio account in tests".into()));
+    }
     let server = neon_vault::chosen_kamio_server();
     Client::for_server(server.as_deref())
         .ok_or_else(|| Failed("Kamio session storage is unavailable (no home directory).".into()))
@@ -306,6 +311,81 @@ pub fn publish_page(vault: &Vault, client: &Client, arguments: &Map<String, Valu
     Ok(vec![lines.join("\n")])
 }
 
+/// Puts a document that is in the vault already on Kamio, for its owner only, and says
+/// how that went. `before` is the text an update replaced; a new document has none.
+///
+/// This never makes anything public, and never fails the tool call: the document is
+/// saved, so an agent that was told of a failure would only publish it again.
+pub fn copy_privately(
+    vault: &Vault,
+    client: Result<Client, Failed>,
+    path: &NotePath,
+    before: Option<&Revision>,
+) -> String {
+    let uploaded = client.and_then(|client| upload(vault, &client, path, before));
+    uploaded.unwrap_or_else(|Failed(why)| {
+        format!(
+            "kamio: NOT copied to Kamio; this version is saved only on this computer. \
+             Reason: {why}. Tell the owner, and do not publish it again."
+        )
+    })
+}
+
+fn upload(
+    vault: &Vault,
+    client: &Client,
+    path: &NotePath,
+    before: Option<&Revision>,
+) -> Result<String, Failed> {
+    let note = vault.read(path)?;
+    let text = document(path, &note.text);
+    let name = path.as_str().rsplit('/').next().unwrap_or_default();
+    let file = client
+        .put_private(name, text)
+        .map_err(|e| Failed(e.to_string()))?;
+    let copy = PrivateCopy {
+        server: client.server().to_owned(),
+        id: file.id,
+        name: name.to_owned(),
+        text: Revision::of(text),
+    };
+    let kept = match before {
+        None => vault
+            .keep_first_private(path, copy.clone())
+            .map(|()| Vec::new()),
+        Some(before) => vault.keep_next_private(path, copy.clone(), before),
+    };
+    // Neon could not find it again, so it does not stay there. Older copies do.
+    let older = kept.map_err(|error| {
+        Failed(match client.remove_private(&copy.id) {
+            Ok(()) => format!("remembering the copy failed: {error}"),
+            Err(left) => format!(
+                "remembering the copy failed: {error}; the private file {} is still on Kamio: {left}",
+                copy.id
+            ),
+        })
+    })?;
+    let mut said = format!(
+        "kamio: private copy saved; only the owner can open it, signed in to Kamio\nkamio_url: {}",
+        client
+            .private_url(&copy.id)
+            .map_err(|e| Failed(e.to_string()))?
+    );
+    for old in older {
+        let dropped = client
+            .remove_private(&old.id)
+            .map_err(|e| e.to_string())
+            .and_then(|()| vault.drop_private(&old).map_err(|e| e.to_string()));
+        if let Err(why) = dropped {
+            said.push_str(&format!(
+                "\nkamio_older_copy: an older copy, {}, could not be deleted and is still there; the next update tries again. Reason: {why}",
+                old.id
+            ));
+        }
+    }
+    Ok(said)
+}
+
 /// Resolves a table reference: exact id, then exact name, then case-insensitive name.
 /// Fails cleanly if multiple tables match.
 fn find_table<'a>(tables: &'a [Table], needle: &str) -> Result<&'a Table, Failed> {
@@ -398,6 +478,190 @@ mod tests {
                 .collect()
         });
         (url, handle)
+    }
+
+    use crate::tools::{publish, update};
+
+    const FILES: &str = "/api/v1/priv/links/blobs";
+
+    fn stored(id: &str) -> (&'static str, String) {
+        let body = json!({"id": format!("file:{id}"), "name": "Report.md", "size": 5,
+            "content_type": "text/plain", "share": null, "public_path": null});
+        ("200 OK", body.to_string())
+    }
+
+    fn signed_in(dir: &tempfile::TempDir, server: &str) -> Result<Client, Failed> {
+        let store = dir.path().join("client.json");
+        std::fs::write(&store, format!(r#"{{"servers":{{"{server}":"sess"}}}}"#)).unwrap();
+        Ok(Client::new(server, store))
+    }
+
+    /// Publishes `Report` and returns what the tool said.
+    fn inbox(vault: &Vault, client: Result<Client, Failed>, body: &str) -> String {
+        let arguments = json!({"title": "Report", "body": body, "agent": "Claude",
+            "sources": ["Secret plan"]});
+        publish(vault, client, arguments.as_object().unwrap())
+            .unwrap()
+            .join("\n")
+    }
+
+    fn change(vault: &Vault, client: Result<Client, Failed>, path: &str, body: &str) -> String {
+        let revision = vault.read(&NotePath::new(path).unwrap()).unwrap().revision;
+        let arguments = json!({"note": path, "revision": revision.to_string(), "body": body});
+        update(vault, client, arguments.as_object().unwrap())
+            .unwrap()
+            .join("\n")
+    }
+
+    fn ids(vault: &Vault) -> Vec<String> {
+        let records = vault.private_records().unwrap();
+        records.into_iter().map(|record| record.copy.id).collect()
+    }
+
+    /// The method and path of each request. None may be able to make anything public.
+    fn asked(requests: &[String]) -> Vec<String> {
+        let asked: Vec<String> = requests
+            .iter()
+            .map(|request| request.split(" HTTP/").next().unwrap().to_owned())
+            .collect();
+        for line in &asked {
+            assert!(line.contains(FILES), "{line}");
+            assert!(!line.contains("/priv/blobs"), "{line}");
+            assert!(
+                !line.starts_with("PATCH") && !line.starts_with("POST"),
+                "{line}"
+            );
+        }
+        asked
+    }
+
+    #[test]
+    fn inboxing_uploads_privately_and_update_leaves_one_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().join("Notes")).unwrap();
+        let (server, handle) = serve(vec![
+            stored("one-1"),
+            stored("two-2"),
+            ("204 No Content", String::new()),
+        ]);
+        let said = inbox(&vault, signed_in(&dir, &server), "First.");
+        assert!(said.contains("kamio: private copy saved"), "{said}");
+        assert!(said.contains(&format!("kamio_url: {server}{FILES}/file%3Aone-1")));
+        assert_eq!(ids(&vault), ["file:one-1"]);
+        // Filing it does not lose the copy.
+        let (from, to) = ("Inbox/Report.md", "Work/Results.md");
+        vault
+            .move_note(&NotePath::new(from).unwrap(), &NotePath::new(to).unwrap())
+            .unwrap();
+        let said = change(&vault, signed_in(&dir, &server), to, "Second.");
+        assert!(!said.contains("kamio_older_copy"), "{said}");
+        assert_eq!(ids(&vault), ["file:two-2"]);
+        assert!(vault.publications().unwrap().is_empty());
+
+        let requests = handle.join().unwrap();
+        assert_eq!(
+            asked(&requests),
+            [
+                format!("PUT {FILES}?name=Report%2Emd"),
+                format!("PUT {FILES}?name=Results%2Emd"),
+                format!("DELETE {FILES}/file%3Aone-1"),
+            ]
+        );
+        // The agent and the sources stay in the vault.
+        assert!(requests[0].ends_with("\r\n\r\nFirst.\n"), "{}", requests[0]);
+        assert!(
+            requests[1].ends_with("\r\n\r\nSecond.\n"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[test]
+    fn a_kamio_failure_keeps_the_note_and_says_why() {
+        for (status, why) in [
+            ("401 Unauthorized", "not signed in to Kamio"),
+            ("413 Payload Too Large", "too large"),
+            ("507 Insufficient Storage", "account is full"),
+            ("500 Internal Server Error", "error 500"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let vault = Vault::open(dir.path().join("Notes")).unwrap();
+            let (server, handle) = serve(vec![(status, String::new())]);
+            let said = inbox(&vault, signed_in(&dir, &server), "First.");
+            assert!(said.starts_with("path: Inbox/Report.md\n"), "{said}");
+            assert!(said.contains("kamio: NOT copied to Kamio"), "{said}");
+            assert!(said.contains(why), "{status}: {said}");
+            let note = vault.read(&NotePath::new("Inbox/Report.md").unwrap());
+            assert!(note.unwrap().text.ends_with("First.\n"));
+            assert!(ids(&vault).is_empty());
+            asked(&handle.join().unwrap());
+        }
+    }
+
+    #[test]
+    fn inboxing_works_signed_out_offline_and_over_the_limit_without_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().join("Notes")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let nobody = Client::new(&server, dir.path().join("none.json"));
+        let said = inbox(&vault, Ok(nobody), "First.");
+        assert!(said.contains("not signed in to Kamio"), "{said}");
+        let said = inbox(&vault, signed_in(&dir, &server), &"x".repeat(1 << 20));
+        assert!(said.contains("limit of 1 MiB"), "{said}");
+        assert!(listener.accept().is_err(), "nothing was asked of Kamio");
+        drop(listener);
+        let said = inbox(&vault, signed_in(&dir, &server), "First.");
+        assert!(said.contains("could not reach Kamio"), "{said}");
+        assert_eq!(vault.inbox().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_update_that_fails_partway_keeps_a_copy_and_the_next_one_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().join("Notes")).unwrap();
+        let (server, handle) = serve(vec![
+            stored("1"),
+            // The upload fails, so the old copy is not touched.
+            ("507 Insufficient Storage", String::new()),
+            // The old copy is in a Links table, so it cannot be deleted yet.
+            stored("2"),
+            (
+                "409 Conflict",
+                r#"{"error":"Remove this file from your tables first"}"#.into(),
+            ),
+            // Both older copies go.
+            stored("3"),
+            ("204 No Content", String::new()),
+            ("404 Not Found", String::new()),
+        ]);
+        let path = "Inbox/Report.md";
+        inbox(&vault, signed_in(&dir, &server), "First.");
+        let said = change(&vault, signed_in(&dir, &server), path, "Second.");
+        assert!(said.contains("account is full"), "{said}");
+        assert_eq!(ids(&vault), ["file:1"]);
+        let said = change(&vault, signed_in(&dir, &server), path, "Third.");
+        assert!(said.contains("kamio: private copy saved"), "{said}");
+        assert!(said.contains("Remove this file from your tables"), "{said}");
+        assert_eq!(ids(&vault), ["file:1", "file:2"]);
+        let said = change(&vault, signed_in(&dir, &server), path, "Fourth.");
+        assert!(!said.contains("kamio_older_copy"), "{said}");
+        assert_eq!(ids(&vault), ["file:3"]);
+        asked(&handle.join().unwrap());
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_remembered_is_not_left_on_kamio() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().join("Notes")).unwrap();
+        let (server, handle) = serve(vec![stored("1"), ("204 No Content", String::new())]);
+        std::fs::create_dir_all(vault.root().join(".neon")).unwrap();
+        std::fs::write(vault.root().join(".neon/private.json"), "[{").unwrap();
+        let said = inbox(&vault, signed_in(&dir, &server), "First.");
+        assert!(said.contains("remembering the copy failed"), "{said}");
+        let requests = handle.join().unwrap();
+        assert_eq!(asked(&requests)[1], format!("DELETE {FILES}/file%3A1"));
     }
 
     #[test]

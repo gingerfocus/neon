@@ -130,9 +130,32 @@ session that gives, in the file the `kamio` command uses, so signing in with eit
 enough. The comment that names the agent and its sources is not sent. You can also publish HTML pages to Kamio and manage Kamio Links bookmarks through
 `neon-mcp`'s `kamio_*` tools, or open Kamio directly from the sidebar.
 
+### Private copies
+
+While you are signed in to Kamio, what an agent puts in the inbox is also uploaded there
+as a private file: only you can open it, signed in. It never becomes public that way;
+only Publish does that. This goes for Markdown and Typst too, and for nothing that was in
+the inbox before and nothing you write yourself. Sign out of Kamio to keep new work on
+this computer.
+
+The note is saved in the vault first. If Kamio is offline, full or refuses it, the agent is
+told that it is only on this computer, and why. An agent's update uploads the new version
+and then deletes the old copy. Your own edits are not uploaded. Kamio takes up to 1 MiB per
+file, does not run a page's scripts in a private copy, so interactive charts stay empty
+there, and adds text files of paid accounts to your own private search. The agent's name
+and sources at the top of the note are not sent.
+
+Neon remembers the copies in `.neon/private.json`, also when you move or rename a note.
+Filing a note keeps its copy. Deleting a note in Neon deletes its copy from Kamio too. If
+that fails, for example when Kamio is offline, Neon says so and the copy stays under
+**Private copies** in Publications, where you can delete it later.
+
+### Publications
+
 Open **Publications** in the sidebar to check every inbox item against your Kamio
 uploads. You can publish an HTML page, open or copy a public link, and remove
-one upload at a time. Markdown stays local. **Changed** means an older version
+one upload at a time. **Private on Kamio** means that only you can open it there.
+**Local only** means it is not on Kamio. **Changed** means an older version
 is still online. **Missing on Kamio** means none of the saved addresses appear
 in this account. **Refresh** checks again, including uploads made outside Neon.
 Removing an upload leaves local files intact. Another copy may keep the URL live.
@@ -215,8 +238,8 @@ server uses the vault you chose in Neon, and follows when you open another.
 | `read` | Returns a note and its revision |
 | `links` | Shows links out, links in, and links that lead nowhere |
 | `list` | Shows the inbox and the folders |
-| `publish` | Puts a new document in the inbox, as Markdown, Typst or a web page |
-| `update` | Replaces the body of a document an agent published |
+| `publish` | Puts a new document in the inbox, as Markdown, Typst or a web page, and a private copy on Kamio if you are signed in |
+| `update` | Replaces the body of a document an agent published, and its private copy |
 
 ## Skills
 
@@ -242,7 +265,7 @@ them, so you can also make or delete them yourself.
 | Crate | What it is |
 |---|---|
 | `crates/vault` | Notes on disk, wikilinks, backlinks, search, moves and the inbox |
-| `crates/kamio` | Signing in to Kamio and publishing a page there |
+| `crates/kamio` | Signing in to Kamio, publishing a page there and keeping private copies |
 | `crates/typst` | Turning a Typst document into a web page |
 | `crates/latex` | Turning a LaTeX document into a PDF with the TeX on this computer |
 | `crates/mcp` | `neon-mcp`, the MCP server |

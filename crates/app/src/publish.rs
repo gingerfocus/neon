@@ -30,6 +30,8 @@ pub struct PublishBar {
     state: State,
     /// Where versions of this page are, oldest first.
     published: Vec<Address>,
+    /// Whether Neon put a copy on Kamio that only the owner can open.
+    private: bool,
     /// Why the last thing asked for did not work.
     problem: Option<SharedString>,
 }
@@ -54,6 +56,7 @@ impl PublishBar {
             kamio,
             state: State::Ready,
             published: Vec::new(),
+            private: false,
             problem: None,
         }
     }
@@ -77,7 +80,23 @@ impl PublishBar {
         *self.path.lock().unwrap_or_else(PoisonError::into_inner) = path;
     }
 
+    /// Looks for a private copy again: an agent's upload ends after its page is written.
+    pub fn check_private_copy(&mut self, cx: &mut Context<Self>) {
+        let private = self.has_private_copy();
+        if std::mem::replace(&mut self.private, private) != private {
+            cx.notify();
+        }
+    }
+
+    /// A list that cannot be read is reported by Publications.
+    fn has_private_copy(&self) -> bool {
+        self.vault
+            .private_copies(&path_now(&self.path), &self.current)
+            .is_ok_and(|copies| !copies.is_empty())
+    }
+
     fn find_addresses(&mut self) {
+        self.private = self.has_private_copy();
         match self.vault.addresses(&path_now(&self.path), &self.current) {
             Ok(addresses) => self.published = addresses,
             Err(error) => {
@@ -342,9 +361,11 @@ impl Render for PublishBar {
         let current = self.published.iter().find(same);
         match current.or(self.published.last()) {
             None => bar
-                .child(says(
-                    "Only on this computer. Publishing lets anyone with the link read it.".into(),
-                ))
+                .child(says(if self.private {
+                    "Neon put a private copy on Kamio. Publishing lets anyone with the link read it.".into()
+                } else {
+                    "Only on this computer. Publishing lets anyone with the link read it.".into()
+                }))
                 .child(publish("Publish", cx)),
             Some(published) => {
                 let current = current.is_some();
@@ -522,6 +543,32 @@ pub(crate) mod tests {
         assert!(asked[1].ends_with("\r\n\r\n<html>two"), "{}", asked[1]);
         assert!(asked[2].starts_with("DELETE /api/v1/priv/blobs/abc.html "));
         assert!(asked[3].starts_with("DELETE /api/v1/priv/blobs/def.html "));
+    }
+
+    #[gpui_kit::test]
+    fn a_private_copy_is_noticed_and_is_not_an_address(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (bar, cx) = bar(cx, "http://127.0.0.1:9", &dir.path().join("client.json"));
+        bar.update(cx, |bar, cx| {
+            bar.refresh(cx);
+            assert!(!bar.private);
+            let page = NotePath::new("Page.html").unwrap();
+            bar.vault.create(&page, "<html>one").unwrap();
+            let copy = neon_vault::PrivateCopy {
+                server: "http://127.0.0.1:9".into(),
+                id: "file:1".into(),
+                name: "Page.html".into(),
+                text: Revision::of("<html>one"),
+            };
+            bar.vault.keep_first_private(&page, copy).unwrap();
+            bar.check_private_copy(cx);
+            assert!(bar.private && bar.published.is_empty());
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("publish").is_some());
+            assert!(window.try_find("copy-link").is_none());
+        });
     }
 
     #[gpui_kit::test]
