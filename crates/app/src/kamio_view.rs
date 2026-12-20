@@ -297,10 +297,15 @@ fn sync_and_load(
 fn build_cookie(server: &str, value: &str) -> Option<wry::cookie::Cookie<'static>> {
     let rest = server.split_once("://")?.1;
     let authority = rest.split('/').next()?;
-    let host = authority.split(':').next().unwrap_or(authority);
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let addr = after_open.split(']').next()?;
+        format!("[{addr}]")
+    } else {
+        authority.split(':').next().unwrap_or(authority).to_string()
+    };
     Some(
         wry::cookie::Cookie::build(("auth_token", value.to_string()))
-            .domain(host.to_string())
+            .domain(host)
             .path("/")
             .http_only(true)
             .secure(server.starts_with("https://"))

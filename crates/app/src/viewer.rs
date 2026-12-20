@@ -119,7 +119,7 @@ impl Viewer {
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(view) = self.view.take() {
-            view.read(cx).raw().focus_parent().ok();
+            view.read(cx).set_visible(false).ok();
         }
         cx.notify();
         cx.spawn_in(window, async move |_, cx| {
@@ -187,6 +187,7 @@ impl Viewer {
         }
         let (vault, path) = (self.vault.clone(), self.path.clone());
         let typeset = if path.kind() == Kind::Latex {
+            #[cfg(target_os = "macos")]
             if self.shown.is_none() && self.problem.is_none() {
                 // The first time takes a few seconds, or a minute if TeX fetches packages.
                 self.problem = Some("Typesetting…".into());

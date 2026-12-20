@@ -1667,7 +1667,7 @@ pub fn run_with_urls(settings: Settings, initial_urls: Vec<String>) -> neon_vaul
         } else {
             vec![
                 KeyBinding::new("ctrl-n", NewNote, None),
-                KeyBinding::new("ctrl-o", OpenVault, None),
+                KeyBinding::new("ctrl-shift-o", OpenVault, None),
                 KeyBinding::new("ctrl-,", OpenSettings, None),
                 KeyBinding::new("ctrl-shift-e", SwitchSide, None),
                 KeyBinding::new("alt-left", Back, None),
@@ -1788,18 +1788,21 @@ fn open(
 }
 
 fn menus(settings: &Settings) -> Vec<Menu> {
+    let mut app_items = vec![
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::action("Check for Updates…", CheckForUpdates),
+        MenuItem::action("Check Every Day", ToggleUpdates).checked(settings.updates()),
+        MenuItem::separator(),
+    ];
+    if cfg!(target_os = "macos") {
+        app_items.push(MenuItem::action("Hide Neon", Hide));
+        app_items.push(MenuItem::action("Hide Others", HideOthers));
+        app_items.push(MenuItem::separator());
+    }
+    app_items.push(MenuItem::action("Quit Neon", Quit));
     vec![
-        Menu::new("Neon").items([
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action("Check for Updates…", CheckForUpdates),
-            MenuItem::action("Check Every Day", ToggleUpdates).checked(settings.updates()),
-            MenuItem::separator(),
-            MenuItem::action("Hide Neon", Hide),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::separator(),
-            MenuItem::action("Quit Neon", Quit),
-        ]),
+        Menu::new("Neon").items(app_items),
         Menu::new("File").items([
             MenuItem::action("New Note", NewNote),
             MenuItem::action("Open Vault…", OpenVault),

@@ -35,15 +35,15 @@ fn main() -> ExitCode {
         }
     }
     let mut settings = Settings::load();
+    #[cfg(target_os = "linux")]
+    if given.is_none() && !urls.is_empty() && neon::instance::forward(&urls) {
+        return ExitCode::SUCCESS;
+    }
     if let Some(folder) = given
         && let Err(message) = choose(&folder, &mut settings)
     {
         eprintln!("neon: {message}");
         return ExitCode::FAILURE;
-    }
-    #[cfg(target_os = "linux")]
-    if !urls.is_empty() && neon::instance::forward(&urls) {
-        return ExitCode::SUCCESS;
     }
     match neon::workspace::run_with_urls(settings, urls) {
         Ok(()) => ExitCode::SUCCESS,

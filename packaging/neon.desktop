@@ -7,5 +7,5 @@ Exec=neon %u
 Icon=neon
 Terminal=false
 Categories=Office;TextEditor;Utility;
-MimeType=x-scheme-handler/neon;text/markdown;
+MimeType=x-scheme-handler/neon;
 StartupWMClass=neon

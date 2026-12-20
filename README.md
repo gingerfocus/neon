@@ -70,7 +70,7 @@ cargo install --path crates/mcp      # neon-mcp, for agents
 neon
 ```
 
-On Linux, shortcuts use `Ctrl` instead of `⌘` (and `Alt+←`/`Alt+→` for Back/Forward).
+On Linux, shortcuts use `Ctrl` instead of `⌘` (`Ctrl+Shift+O` for Open Vault so Vim's `Ctrl+O` keeps jumping back, and `Alt+←`/`Alt+→` for Back/Forward).
 
 | Key | What it does |
 |---|---|

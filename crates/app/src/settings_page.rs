@@ -400,8 +400,12 @@ fn bundled_server(app: &Path) -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::PermissionsExt as _;
         let sibling = dir.join("neon-mcp");
-        if sibling.is_file() {
+        if sibling
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
             return sibling.to_str().map(str::to_owned);
         }
     }
@@ -434,6 +438,26 @@ mod tests {
         assert_eq!(
             server("/Users/me/My Apps/Neon.app/Contents/MacOS/neon").as_deref(),
             Some("/Users/me/My Apps/Neon.app/Contents/MacOS/neon-mcp")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_detects_only_executable_sibling_server() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("neon");
+        let mcp = dir.path().join("neon-mcp");
+        fs::write(&app, "").unwrap();
+        fs::write(&mcp, "").unwrap();
+        fs::set_permissions(&mcp, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(bundled_server(&app), None);
+
+        fs::set_permissions(&mcp, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            bundled_server(&app).as_deref(),
+            Some(mcp.to_str().unwrap())
         );
     }
 }

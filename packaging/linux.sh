@@ -34,17 +34,28 @@ cat >"$stage/install.sh" <<'EOF'
 #!/bin/sh
 set -eu
 prefix=${1:-${HOME}/.local}
+prefix=$(mkdir -p "$prefix" && CDPATH= cd -- "$prefix" && pwd)
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 install -Dm755 "$here/bin/neon" "$prefix/bin/neon"
 install -Dm755 "$here/bin/neon-mcp" "$prefix/bin/neon-mcp"
-install -Dm644 "$here/share/applications/neon.desktop" "$prefix/share/applications/neon.desktop"
+mkdir -p "$prefix/share/applications"
+sed "s|^Exec=neon %u$|Exec=$prefix/bin/neon %u|" \
+    "$here/share/applications/neon.desktop" >"$prefix/share/applications/neon.desktop"
+chmod 644 "$prefix/share/applications/neon.desktop"
 install -Dm644 "$here/share/icons/hicolor/scalable/apps/neon.svg" "$prefix/share/icons/hicolor/scalable/apps/neon.svg"
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$prefix/share/applications" >/dev/null 2>&1 || true
 fi
-if command -v xdg-mime >/dev/null 2>&1; then
-    xdg-mime default neon.desktop x-scheme-handler/neon >/dev/null 2>&1 || true
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "$prefix/share/icons/hicolor" >/dev/null 2>&1 || true
 fi
+case "$prefix" in
+    "$HOME"|"$HOME"/*)
+        if command -v xdg-mime >/dev/null 2>&1; then
+            xdg-mime default neon.desktop x-scheme-handler/neon >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
 echo "Installed Neon to $prefix"
 EOF
 chmod +x "$stage/install.sh"
