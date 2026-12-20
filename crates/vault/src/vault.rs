@@ -41,6 +41,11 @@ impl Revision {
         digest(text.as_bytes())
     }
 
+    /// The revision of a document that is not text.
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        digest(bytes)
+    }
+
     /// A revision a caller was given earlier. Any other text simply never matches.
     pub fn from_hex(hex: impl Into<String>) -> Self {
         Self(hex.into())

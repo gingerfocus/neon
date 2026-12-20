@@ -88,7 +88,7 @@ There are no macros, marks, folds or block selection yet.
 Neon shares [Kamio’s orange palette](./etc/branding/) in both themes.
 The editor highlights Markdown headings, lists, links, emphasis and code.
 A fenced block tagged `typ` or `typst` uses the same highlighting as a
-`.typ` file.
+`.typ` file, and one tagged `tex` or `latex` the same as a `.tex` file.
 
 ## Settings
 
@@ -132,9 +132,35 @@ last good version. Agents can publish Typst too. Link to it with `[[Paper.typ]]`
 
 The preview uses Typst's own HTML output, which is
 [unfinished](https://github.com/typst/typst/issues/5512): text, equations, tables, figures
-and images work, but page layout is left out. A document can use other files in the vault,
-but nothing outside it, and no packages such as `@preview/cetz`, because Neon does not
-download them.
+and images work, but page layout is left out. What has a fixed width and height, such as
+a drawing from CeTZ, is shown as an image. A document can use other files in the vault, but
+nothing outside it.
+
+Packages such as `@preview/cetz:0.4.2` work as they do with the `typst` command. Neon looks
+in the same folders, so your own `@local` packages work and nothing is downloaded twice, and
+fetches a missing `@preview` package from packages.typst.org. A package reads only its own
+files.
+
+## LaTeX
+
+A `.tex` file opens with highlighting, and **Preview** shows it as a PDF that follows each
+change. A mistake is shown above the last good version, with its line. Link to it as
+`[[Paper.tex]]`.
+
+Neon brings no TeX of its own, which would be many times larger than Neon. It uses what is
+on your Mac: `latexmk`, which comes with MacTeX and TinyTeX, or else
+[Tectonic](https://tectonic-typesetting.github.io), one small program that fetches the
+packages a document needs:
+
+```sh
+brew install tectonic
+```
+
+With `latexmk`, a comment at the top chooses the engine: `% !TEX program = xelatex` or
+`lualatex`. Bibliographies and `\input` work. TeX runs in a macOS sandbox, so a document
+cannot read your files outside the vault, run other programs through `\write18`, or change
+the vault. What TeX writes goes to a temporary folder. Agents cannot publish LaTeX yet, but
+can read it.
 
 ## PDFs
 
@@ -201,6 +227,7 @@ them, so you can also make or delete them yourself.
 | `crates/vault` | Notes on disk, wikilinks, backlinks, search, moves and the inbox |
 | `crates/kamio` | Signing in to Kamio and publishing a page there |
 | `crates/typst` | Turning a Typst document into a web page |
+| `crates/latex` | Turning a LaTeX document into a PDF with the TeX on this computer |
 | `crates/mcp` | `neon-mcp`, the MCP server |
 | `crates/app` | `neon`, the window |
 

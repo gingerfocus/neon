@@ -1,0 +1,25 @@
+; What a TeX program may do. A document may come from an agent, and TeX can read and
+; write any file by name, so the files of people are closed but for what it needs.
+; Later rules win. Params are set in macos.rs.
+(version 1)
+(allow default)
+
+(deny file-read-data
+    (subpath "/Users") (subpath "/Volumes")
+    (subpath "/private/tmp") (subpath "/private/var/folders"))
+(allow file-read-data
+    (subpath (param "VAULT")) (subpath (param "OUT"))
+    (literal (param "PROGRAM")) (subpath (param "TREE"))
+    (subpath (param "TECTONIC"))
+    (subpath (string-append (param "HOME") "/Library/texlive"))
+    (subpath (string-append (param "HOME") "/Library/texmf"))
+    (subpath (string-append (param "HOME") "/texmf"))
+    (subpath (string-append (param "HOME") "/Library/Fonts")))
+(deny file-read-data (regex (param "HIDDEN")))
+
+(deny file-write*)
+(allow file-write*
+    (subpath (param "OUT")) (subpath (param "TECTONIC"))
+    (subpath (string-append (param "HOME") "/Library/texlive"))
+    (subpath (string-append (param "TREE") "/texmf-var"))
+    (literal "/dev/null"))

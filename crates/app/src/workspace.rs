@@ -819,7 +819,7 @@ impl Workspace {
                     .overflow_x_scroll()
                     .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                         let label = match tab {
-                            (Page::Preview, Some(p)) if p.kind() == Kind::Typst => {
+                            (Page::Preview, Some(p)) if p.is_typeset() => {
                                 format!("{} preview", p.name())
                             }
                             (_, Some(p)) => p.name().to_owned(),
@@ -870,7 +870,7 @@ impl Workspace {
                     })),
             )
             .when(
-                active.0 == Page::Note && active.1.is_some_and(|p| p.kind() == Kind::Typst),
+                active.0 == Page::Note && active.1.is_some_and(|p| p.is_typeset()),
                 |d| {
                     d.child(
                         div()
@@ -2331,6 +2331,7 @@ mod tests {
             ("F/A.PDF", "B", "F/B.PDF"),
             ("F/A.pdf", "v1.2", "F/v1.2.pdf"),
             ("F/A.typ", "B", "F/B.typ"),
+            ("F/A.tex", "B", "F/B.tex"),
             ("F/A.md", "B", "F/B.md"),
         ] {
             assert_eq!(renamed(&note(path), name), Some(note(to)), "{path} {name}");

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vault", "crates/kamio", "crates/typst", "crates/mcp", "crates/app"]
+members = ["crates/vault", "crates/kamio", "crates/typst", "crates/latex", "crates/mcp", "crates/app"]
 
 [workspace.package]
 version = "0.2.3"
@@ -12,6 +12,7 @@ repository = "https://github.com/gingerfocus/neon"
 [workspace.dependencies]
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 neon-kamio = { path = "crates/kamio" }
+neon-latex = { path = "crates/latex" }
 neon-typst = { path = "crates/typst" }
 neon-vault = { path = "crates/vault" }
 serde_json = "1"

@@ -58,6 +58,17 @@ pub fn init(cx: &mut App) {
         registry.register("typst", &typst);
         registry.register("typ", &typst);
 
+        let latex = GrammarConfig::new(
+            "latex",
+            tree_sitter_latex::LANGUAGE.into(),
+            vec![],
+            include_str!("latex.scm"),
+            "",
+            "",
+        );
+        registry.register("latex", &latex);
+        registry.register("tex", &latex);
+
         // Extend the bundled Markdown queries, keeping inline and fenced injections.
         let mut markdown = registry
             .language("markdown")
@@ -144,7 +155,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn both_languages_use_the_active_palette(cx: &mut TestAppContext) {
+    fn each_language_uses_the_active_palette(cx: &mut TestAppContext) {
         cx.update(init);
         let check = |cx: &mut TestAppContext, language, source: &str, tokens: &[(&str, &str)]| {
             let mut parser = SyntaxHighlighter::new(language);
@@ -198,6 +209,24 @@ mod tests {
                 ("size", "property"),
                 ("abc", "string"),
                 ("x^", "variable"),
+            ],
+        );
+        check(
+            cx,
+            "latex",
+            "\\documentclass{article}\n% remark\n\\begin{document}\n\\section{Notes}\n\
+             Hello \\emph{you}, see \\ref{one}: $x^2$\n\\end{document}\n",
+            &[
+                ("\\documentclass", "function"),
+                ("remark", "comment"),
+                ("\\begin", "keyword"),
+                ("document}\n\\section", "property"),
+                ("\\section", "function"),
+                ("Notes", "title"),
+                ("\\emph", "function"),
+                ("one", "link_text"),
+                ("$x", "punctuation.special"),
+                ("^", "operator"),
             ],
         );
     }

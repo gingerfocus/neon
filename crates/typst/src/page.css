@@ -15,6 +15,9 @@ h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 2em 0 0.6em; }
 body > :first-child { margin-top: 0; }
 a { color: var(--ink); text-underline-offset: 0.15em; }
 img, svg { max-width: 100%; height: auto; }
+/* A drawing is made for white paper: its lines are black. */
+svg { background: light-dark(transparent, #fff); }
+figure svg { box-shadow: 0 0 0 0.5rem light-dark(transparent, #fff); }
 figure { margin: 2rem 0; text-align: center; }
 figcaption { margin-top: 0.75rem; font-size: 0.9em; opacity: 0.75; }
 table { border-collapse: collapse; margin: 1.5rem auto; }
