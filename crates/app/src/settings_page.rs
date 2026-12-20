@@ -388,15 +388,24 @@ fn mcp_command(app: Option<&Path>) -> String {
 }
 
 fn bundled_server(app: &Path) -> Option<String> {
-    let folder = app.parent()?.to_str()?;
-    let bundle = folder.strip_suffix("/Contents/MacOS")?;
-    // Started from the disk image or a place macOS made up: the path will not last.
-    let bundle = if bundle.starts_with("/Volumes/") || bundle.contains("/AppTranslocation/") {
-        "/Applications/Neon.app"
-    } else {
-        bundle
-    };
-    Some(format!("{bundle}/Contents/MacOS/neon-mcp"))
+    let dir = app.parent()?;
+    if let Some(bundle) = dir.to_str().and_then(|s| s.strip_suffix("/Contents/MacOS")) {
+        // Started from the disk image or a place macOS made up: the path will not last.
+        let bundle = if bundle.starts_with("/Volumes/") || bundle.contains("/AppTranslocation/") {
+            "/Applications/Neon.app"
+        } else {
+            bundle
+        };
+        return Some(format!("{bundle}/Contents/MacOS/neon-mcp"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sibling = dir.join("neon-mcp");
+        if sibling.is_file() {
+            return sibling.to_str().map(str::to_owned);
+        }
+    }
+    None
 }
 
 fn shell_quote(text: &str) -> String {

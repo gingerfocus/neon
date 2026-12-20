@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Neon
+GenericName=Markdown Vault
+Comment=A fast, native Markdown vault for researchers who work with AI agents
+Exec=neon %u
+Icon=neon
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=x-scheme-handler/neon;text/markdown;
+StartupWMClass=neon

@@ -435,9 +435,16 @@ impl Sidebar {
             "left" | "h" if plain => self.collapse(cx),
             "enter" if plain => self.activate(cx),
             "f2" | "r" if plain => self.rename_cursor(window, cx),
-            "backspace" if keys.platform && !(keys.control || keys.alt || keys.shift) => {
+            "backspace"
+                if if cfg!(target_os = "macos") {
+                    keys.platform && !(keys.control || keys.alt || keys.shift)
+                } else {
+                    keys.control && !(keys.platform || keys.alt || keys.shift)
+                } =>
+            {
                 self.delete_cursor(cx)
             }
+            "delete" if plain => self.delete_cursor(cx),
             "n" if plain => self.ask_note_name(window, cx),
             "n" if shift => {
                 let folder = self.target_folder(cx);
@@ -665,7 +672,11 @@ impl Sidebar {
                     .ghost()
                     .xsmall()
                     .icon(gpui_kit::assets::IconName::FilePlus)
-                    .tooltip("New note (⌘N)")
+                    .tooltip(if cfg!(target_os = "macos") {
+                        "New note (⌘N)"
+                    } else {
+                        "New note (Ctrl+N)"
+                    })
                     .accessibility_label("New note")
                     .text_color(muted)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2317,7 +2328,16 @@ mod tests {
         tree(&dir);
         let mounted = mount(cx, &dir);
         click_folder_row(cx, mounted.window, "C");
-        act(cx, mounted.window, |w, cx| w.press("cmd-backspace", cx));
+        act(cx, mounted.window, |w, cx| {
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-backspace"
+                } else {
+                    "ctrl-backspace"
+                },
+                cx,
+            )
+        });
         assert_eq!(
             *mounted.events.borrow(),
             [SidebarEvent::Delete(Item::Folder(

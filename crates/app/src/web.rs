@@ -29,7 +29,7 @@ pub enum Content {
 }
 
 impl Content {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Html(text) => text.as_bytes(),
@@ -38,11 +38,15 @@ impl Content {
     }
 
     /// The content type and the policy. WebKit draws a PDF with a view of its own,
-    /// which a sandbox blocks. That view runs no page scripts and loads nothing.
-    #[cfg(target_os = "macos")]
+    /// which a sandbox blocks. That view runs no page scripts and loads nothing; on
+    /// Linux, WebKitGTK's built-in PDF.js wrapper needs inline styles to fill the view.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn headers(&self) -> (&'static str, &'static str) {
         match self {
             Self::Html(_) => ("text/html; charset=utf-8", POLICY),
+            #[cfg(target_os = "linux")]
+            Self::Pdf(_) => ("application/pdf", "default-src 'none'; style-src 'unsafe-inline'"),
+            #[cfg(not(target_os = "linux"))]
             Self::Pdf(_) => ("application/pdf", "default-src 'none'"),
         }
     }
@@ -93,7 +97,7 @@ fn may_open(address: &str, links: &UnboundedSender<String>) -> bool {
 }
 
 /// A web view for `page`. Nothing it keeps outlives it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn view(
     page: Page,
     links: UnboundedSender<String>,

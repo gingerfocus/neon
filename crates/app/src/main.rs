@@ -6,7 +6,7 @@ use std::{
 use neon::settings::Settings;
 use neon_vault::Vault;
 
-const USAGE: &str = "usage: neon [--vault <folder>]
+const USAGE: &str = "usage: neon [--vault <folder>] [neon://...]
 
 Opens your vault, a folder of Markdown notes. The first start asks which folder it is.
 --vault chooses another one from now on, like File > Open Vault. Agents that use
@@ -14,6 +14,7 @@ neon-mcp get the same vault.";
 
 fn main() -> ExitCode {
     let mut given = None;
+    let mut urls = Vec::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
                 Some(folder) => given = Some(PathBuf::from(folder)),
                 None => return usage_error("--vault needs a folder"),
             },
+            Some(url) if url.starts_with("neon://") => urls.push(url.to_owned()),
             _ => return usage_error(&format!("unknown argument {}", arg.to_string_lossy())),
         }
     }
@@ -39,7 +41,11 @@ fn main() -> ExitCode {
         eprintln!("neon: {message}");
         return ExitCode::FAILURE;
     }
-    match neon::run(settings) {
+    #[cfg(target_os = "linux")]
+    if !urls.is_empty() && neon::instance::forward(&urls) {
+        return ExitCode::SUCCESS;
+    }
+    match neon::workspace::run_with_urls(settings, urls) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("neon: {error}");

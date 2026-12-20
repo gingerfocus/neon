@@ -118,7 +118,15 @@ impl EventEmitter<PaneEvent> for Pane {}
 
 impl Pane {
     pub fn new(library: Entity<Library>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.bind_keys([KeyBinding::new("cmd-s", Save, Some(KEY_CONTEXT))]);
+        cx.bind_keys([KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-s"
+            } else {
+                "ctrl-s"
+            },
+            Save,
+            Some(KEY_CONTEXT),
+        )]);
         let pane = cx.weak_entity();
         let current = Rc::new(RefCell::new(None));
         let editor = cx.new(|cx| new_editor(&library, &pane, &current, window, cx));
@@ -944,14 +952,18 @@ impl Pane {
                     .child("No note is open"),
             )
             .child(
-                div()
-                    .text_size(px(13.))
-                    .child("Select a note, or press ⌘N to write one."),
+                div().text_size(px(13.)).child(if cfg!(target_os = "macos") {
+                    "Select a note, or press ⌘N to write one."
+                } else {
+                    "Select a note, or press Ctrl+N to write one."
+                }),
             )
             .child(
-                div()
-                    .text_size(px(12.))
-                    .child("To let an agent use your vault, see Settings (⌘,)."),
+                div().text_size(px(12.)).child(if cfg!(target_os = "macos") {
+                    "To let an agent use your vault, see Settings (⌘,)."
+                } else {
+                    "To let an agent use your vault, see Settings (Ctrl+,)."
+                }),
             )
     }
 }
@@ -1315,7 +1327,14 @@ mod tests {
         assert_eq!(fixture.text(cx), "b");
         assert!(!fixture.edited(cx), "opening is not an edit");
 
-        fixture.press(cx, "cmd-z");
+        fixture.press(
+            cx,
+            if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            },
+        );
         assert_eq!(fixture.text(cx), "b", "undo does not go back into A");
     }
 
@@ -1439,7 +1458,14 @@ mod tests {
             fixture.press(cx, "right");
         }
 
-        fixture.press(cx, "cmd-enter");
+        fixture.press(
+            cx,
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+        );
         assert_eq!(fixture.events(), [PaneEvent::Follow(note("Other.md"))]);
         assert_eq!(
             fixture.text(cx),
@@ -1454,7 +1480,14 @@ mod tests {
         fixture.open(cx, "Top.md");
         fixture.press(cx, "right");
 
-        fixture.press(cx, "cmd-enter");
+        fixture.press(
+            cx,
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+        );
         assert_eq!(fixture.events(), [PaneEvent::Create(note("Nope.md"))]);
     }
 
@@ -1471,7 +1504,14 @@ mod tests {
         fixture.open(cx, "Top.md");
         fixture.press(cx, "right");
 
-        fixture.press(cx, "cmd-enter");
+        fixture.press(
+            cx,
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+        );
         assert!(fixture.events().is_empty());
         assert!(fixture.shows(cx, "close-banner"));
 
@@ -1489,7 +1529,14 @@ mod tests {
         for _ in 0..15 {
             fixture.press(cx, "right");
         }
-        fixture.press(cx, "cmd-enter");
+        fixture.press(
+            cx,
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+        );
         assert!(fixture.events().is_empty());
         fixture.type_text(cx, "!");
         assert_eq!(
@@ -1548,7 +1595,14 @@ mod tests {
         );
         assert!(!fixture.edited(cx));
 
-        fixture.press(cx, "cmd-s");
+        fixture.press(
+            cx,
+            if cfg!(target_os = "macos") {
+                "cmd-s"
+            } else {
+                "ctrl-s"
+            },
+        );
         assert!(fixture.open(cx, "Other.md"));
         assert_eq!(fs::read(fixture.file("Crlf.md")).unwrap(), crlf.as_bytes());
         assert!(!fixture.edited(cx));
@@ -1688,7 +1742,15 @@ mod tests {
     #[gpui_kit::test]
     fn vim_leaves_other_keys_and_other_notes_alone(cx: &mut TestAppContext) {
         let fixture = vim_setup(cx, "one\n");
-        vim(&fixture, cx, "x<cmd-s>");
+        vim(
+            &fixture,
+            cx,
+            if cfg!(target_os = "macos") {
+                "x<cmd-s>"
+            } else {
+                "x<ctrl-s>"
+            },
+        );
         assert_eq!(fixture.read("A.md"), "ne\n");
         vim(&fixture, cx, "i");
         assert!(fixture.open(cx, "B.md"));

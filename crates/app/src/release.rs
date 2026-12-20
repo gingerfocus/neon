@@ -333,6 +333,7 @@ mod tests {
         address
     }
 
+    #[cfg(target_os = "macos")]
     fn sha256(bytes: &[u8]) -> String {
         let hash = Sha256::digest(bytes);
         hash.iter().map(|byte| format!("{byte:02x}")).collect()

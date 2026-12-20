@@ -3,6 +3,8 @@
 pub mod bookmarks;
 pub mod deep_link;
 mod document;
+#[cfg(target_os = "linux")]
+pub mod instance;
 pub mod kamio_view;
 pub mod library;
 pub mod look;

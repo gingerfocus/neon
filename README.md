@@ -48,13 +48,29 @@ Neon accepts only the disk image for your processor from this repository's relea
 only if it has the checksum that GitHub lists. Without a Developer ID there is no
 signature that proves who built it, so you trust this repository and GitHub.
 
-Anywhere else, or for the commands alone (Linux should build but is not tested yet):
+On Linux (X11 or XWayland), install the GTK 3 and WebKitGTK 4.1 development libraries,
+then build and install the tarball and `.desktop` entry (including the `neon://` URL
+handler):
+
+```sh
+sudo apt install build-essential pkg-config libgtk-3-dev \
+  libwebkit2gtk-4.1-dev libsoup-3.0-dev libssl-dev libx11-dev \
+  libxcb-render0-dev libxcb-shm0-dev libxkbcommon-dev \
+  libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev libasound2-dev
+packaging/linux.sh
+tar -xzf target/linux/Neon-*-linux-*.tar.gz -C /tmp
+/tmp/Neon-*-linux-*/install.sh ~/.local
+```
+
+Or build the binaries directly with Cargo:
 
 ```sh
 cargo install --path crates/app      # neon, the window
 cargo install --path crates/mcp      # neon-mcp, for agents
 neon
 ```
+
+On Linux, shortcuts use `Ctrl` instead of `⌘` (and `Alt+←`/`Alt+→` for Back/Forward).
 
 | Key | What it does |
 |---|---|
@@ -121,7 +137,8 @@ is still online. **Missing on Kamio** means none of the saved addresses appear
 in this account. **Refresh** checks again, including uploads made outside Neon.
 Removing an upload leaves local files intact. Another copy may keep the URL live.
 
-Web pages, PDFs and previews need a Mac for now.
+Web pages, PDFs, Typst previews, and the Kamio tab work on macOS (WKWebView) and Linux
+(WebKitGTK on X11 or XWayland).
 
 ## Typst
 
