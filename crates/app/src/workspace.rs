@@ -9,10 +9,10 @@ use std::{
 use futures_util::StreamExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Context, Entity, KeyBinding, Menu, MenuItem, OsAction,
-    PathPromptOptions, PromptLevel, Render, SharedString, Subscription, Task, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowOptions,
+    PathPromptOptions, PromptLevel, Render, SharedString, Subscription, Task, TestSupportExt as _,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
     component::{
-        WindowExt as _,
+        ActiveTheme as _, WindowExt as _,
         input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
         notification::Notification,
         resizable::{h_resizable, resizable_panel},
@@ -68,6 +68,7 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// What the right side shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
+    Preview,
     Note,
     Publications,
     Skills,
@@ -82,6 +83,12 @@ pub struct Workspace {
     skills: Entity<SkillsPage>,
     settings_page: Entity<SettingsPage>,
     page: Page,
+    tab_scroll: gpui_kit::ScrollHandle,
+    tabs: Vec<(Page, Option<NotePath>)>,
+    preview: Option<Entity<Viewer>>,
+    hidden_previews: HashMap<NotePath, Entity<Viewer>>,
+    parked: HashMap<NotePath, (Entity<Pane>, Subscription)>,
+    pane_events: Subscription,
     settings: Settings,
     back: Vec<NotePath>,
     forward: Vec<NotePath>,
@@ -127,7 +134,8 @@ impl Workspace {
         };
         let skills =
             cx.new(|cx| SkillsPage::new(settings.skills(), home, library.read(cx).vault().root()));
-        let settings_page = cx.new(|_| SettingsPage::new(settings.appearance()));
+        let settings_page =
+            cx.new(|_| SettingsPage::new(settings.appearance(), settings.embedded_browser()));
         let subscriptions = vec![
             cx.subscribe_in(&settings_page, window, Self::on_settings),
             cx.subscribe_in(&skills, window, Self::on_skills),
@@ -147,17 +155,22 @@ impl Workspace {
                 },
             ),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
-            cx.subscribe_in(&pane, window, Self::on_pane),
             cx.subscribe_in(&update, window, Self::on_update),
         ];
         Self {
             library,
             sidebar,
+            pane_events: cx.subscribe_in(&pane, window, Self::on_pane),
             pane,
             publications,
             skills,
             settings_page,
             page: Page::Note,
+            tab_scroll: Default::default(),
+            tabs: vec![],
+            preview: None,
+            hidden_previews: HashMap::new(),
+            parked: HashMap::new(),
             settings,
             back: Vec::new(),
             forward: Vec::new(),
@@ -282,6 +295,11 @@ impl Workspace {
         }
         match self.page {
             Page::Note | Page::Settings => {}
+            Page::Preview => self
+                .preview
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, cx| v.check_disk(cx)),
             Page::Publications => self.publications.update(cx, |page, cx| page.load_local(cx)),
             Page::Skills => self.skills.update(cx, |page, cx| page.refresh(cx)),
         }
@@ -293,7 +311,7 @@ impl Workspace {
     }
 
     fn select_open_note(&self, cx: &mut Context<Self>) {
-        let path = self.pane.read(cx).path().cloned();
+        let path = self.current(cx).1;
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.select(path, cx));
     }
@@ -307,13 +325,13 @@ impl Workspace {
     ) {
         match event {
             SidebarEvent::Publications => {
-                self.page = Page::Publications;
+                self.activate(Page::Publications, None, cx);
                 self.publications
                     .update(cx, |page, cx| page.refresh(window, cx));
                 cx.notify();
             }
             SidebarEvent::Skills => {
-                self.page = Page::Skills;
+                self.activate(Page::Skills, None, cx);
                 self.skills.update(cx, |page, cx| page.refresh(cx));
                 cx.notify();
             }
@@ -383,7 +401,19 @@ impl Workspace {
             PaneEvent::Follow(path) => self.visit(path, window, cx),
             PaneEvent::Create(path) => self.create(path, window, cx),
             PaneEvent::Preview(path) => self.open_page(path, window, cx),
-            PaneEvent::Closed => self.select_open_note(cx),
+            PaneEvent::Closed => {
+                if self.pane.read(cx).path().is_none() {
+                    self.tabs.retain(|(page, path)| {
+                        *page != Page::Note
+                            || path.as_ref().is_some_and(|p| self.parked.contains_key(p))
+                    });
+                    if self.page == Page::Note && !self.tabs.is_empty() {
+                        self.select_tab(self.tabs.len() - 1, window, cx);
+                    }
+                    cx.notify();
+                }
+                self.select_open_note(cx);
+            }
             PaneEvent::Back => self.go_back(&Back, window, cx),
             PaneEvent::Forward => self.go_forward(&Forward, window, cx),
             PaneEvent::Quit => self.quit(window, cx),
@@ -413,7 +443,7 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.page = Page::Settings;
+        self.activate(Page::Settings, None, cx);
         self.settings_page.update(cx, |page, cx| page.refresh(cx));
         cx.notify();
     }
@@ -431,6 +461,11 @@ impl Workspace {
                     notice(format!("Could not remember this: {error}"), window, cx);
                 }
             }
+            settings_page::Action::Browser(on) => {
+                if let Err(error) = self.settings.set_embedded_browser(*on) {
+                    notice(format!("Could not remember this: {error}"), window, cx)
+                }
+            }
             settings_page::Action::Close => self.close_page(window, cx),
         }
     }
@@ -441,26 +476,224 @@ impl Workspace {
         NotePath::new(file.strip_prefix(root).ok()?.to_str()?).ok()
     }
 
-    /// Goes back from a page to the note.
+    fn strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let active = self.current(cx);
+        let theme = cx.theme();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .text_sm()
+            .bg(theme.muted)
+            .h(px(36.))
+            .child(
+                div()
+                    .id("tabs")
+                    .track_scroll(&self.tab_scroll)
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                        let label = match tab {
+                            (Page::Preview, Some(p)) if p.kind() == Kind::Typst => {
+                                format!("{} preview", p.name())
+                            }
+                            (_, Some(p)) => p.name().to_owned(),
+                            (Page::Settings, _) => "Settings".into(),
+                            (Page::Skills, _) => "Skills".into(),
+                            _ => "Publications".into(),
+                        };
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .h(px(36.))
+                            .when(tab == &active, |d| d.bg(theme.background))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("tab-{i}")))
+                                    .test_support()
+                                    .cursor_pointer()
+                                    .child(label)
+                                    .on_click(
+                                        cx.listener(move |this, _, w, cx| {
+                                            this.select_tab(i, w, cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("close-tab-{i}")))
+                                    .test_support()
+                                    .cursor_pointer()
+                                    .text_color(theme.muted_foreground)
+                                    .child("×")
+                                    .on_click(
+                                        cx.listener(move |this, _, w, cx| this.close_tab(i, w, cx)),
+                                    ),
+                            )
+                    })),
+            )
+            .when(
+                active.0 == Page::Note && active.1.is_some_and(|p| p.kind() == Kind::Typst),
+                |d| {
+                    d.child(
+                        div()
+                            .id("preview")
+                            .test_support()
+                            .cursor_pointer()
+                            .px_2()
+                            .child("Preview")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pane.update(cx, |p, cx| p.preview(cx))
+                            })),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .id("inbox-tab")
+                    .test_support()
+                    .cursor_pointer()
+                    .px_3()
+                    .child("Inbox")
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.on_sidebar(&this.sidebar.clone(), &SidebarEvent::Publications, w, cx)
+                    })),
+            )
+    }
+
+    fn hide_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.preview.take() {
+            view.update(cx, |v, cx| v.set_visible(false, cx));
+            self.hidden_previews
+                .insert(view.read(cx).path().clone(), view);
+        }
+    }
+
+    fn activate(&mut self, page: Page, path: Option<NotePath>, cx: &mut Context<Self>) {
+        if page != Page::Preview {
+            self.hide_preview(cx);
+        }
+        self.page = page;
+        let tab = (page, path);
+        let index = self.tabs.iter().position(|t| *t == tab).unwrap_or_else(|| {
+            self.tabs.push(tab);
+            self.tabs.len() - 1
+        });
+        self.tab_scroll.scroll_to_item(index);
+        self.select_open_note(cx);
+        cx.notify();
+    }
+
+    fn current(&self, cx: &App) -> (Page, Option<NotePath>) {
+        (
+            self.page,
+            match self.page {
+                Page::Note => self.pane.read(cx).path().cloned(),
+                Page::Preview => self.preview.as_ref().map(|v| v.read(cx).path().clone()),
+                _ => None,
+            },
+        )
+    }
+
+    fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (page, path) = self.tabs[index].clone();
+        if let Some(path) = path {
+            if page == Page::Preview {
+                self.open_page(&path, window, cx)
+            } else {
+                self.visit(&path, window, cx)
+            }
+        } else {
+            let event = match page {
+                Page::Settings => SidebarEvent::Settings,
+                Page::Skills => SidebarEvent::Skills,
+                _ => SidebarEvent::Publications,
+            };
+            self.on_sidebar(&self.sidebar.clone(), &event, window, cx);
+        }
+    }
+
     fn close_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = Page::Note;
-        self.pane.update(cx, |pane, cx| pane.focus(window, cx));
+        if let Some(i) = self.tabs.iter().position(|t| *t == self.current(cx)) {
+            self.close_tab(i, window, cx);
+        }
+    }
+
+    fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.tabs[i] == self.current(cx);
+        if let (Page::Note, Some(path)) = &self.tabs[i] {
+            if self.pane.read(cx).path() == Some(path) {
+                if !self.pane.update(cx, |p, cx| p.save(cx)) {
+                    return;
+                }
+                self.pane.update(cx, |p, cx| p.close_note(window, cx));
+            } else {
+                self.parked.remove(path);
+            }
+        }
+        if let (Page::Preview, Some(path)) = &self.tabs[i] {
+            self.hidden_previews.remove(path);
+        }
+        self.tabs.remove(i);
+        if active {
+            self.preview = None;
+            self.page = Page::Note;
+            if !self.tabs.is_empty() {
+                self.select_tab(i.saturating_sub(1), window, cx);
+            } else {
+                window.set_window_title("Neon");
+            }
+        }
         cx.notify();
     }
 
     fn show(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let shown = self.pane.update(cx, |pane, cx| pane.open(path, window, cx));
+        let old = self.pane.read(cx).path().cloned();
+        let shown = if old.as_ref() == Some(path) {
+            self.pane.update(cx, |p, cx| p.focus(window, cx));
+            true
+        } else if !self.pane.update(cx, |p, cx| p.save(cx)) {
+            false
+        } else if old.is_none() && !self.parked.contains_key(path) {
+            self.pane.update(cx, |p, cx| p.open(path, window, cx))
+        } else {
+            let (pane, events) = if let Some(pair) = self.parked.remove(path) {
+                pair
+            } else {
+                let pane = cx.new(|cx| Pane::new(self.library.clone(), window, cx));
+                if !pane.update(cx, |p, cx| p.open(path, window, cx)) {
+                    notice(format!("Could not open {path}"), window, cx);
+                    return false;
+                }
+                let events = cx.subscribe_in(&pane, window, Self::on_pane);
+                (pane, events)
+            };
+            let previous = std::mem::replace(&mut self.pane, pane);
+            let subscription = std::mem::replace(&mut self.pane_events, events);
+            if let Some(old) = old {
+                self.parked.insert(old, (previous, subscription));
+            }
+            self.pane.update(cx, |p, cx| {
+                p.set_vim(self.settings.vim(), cx);
+                p.check_disk(window, cx);
+                p.focus(window, cx)
+            });
+            true
+        };
         if shown {
-            self.page = Page::Note;
+            self.activate(Page::Note, Some(path.clone()), cx);
             cx.notify();
             window.set_window_title(path.name());
-            self.select_open_note(cx);
         }
         shown
     }
 
-    /// Opens a note and remembers the one before it, for Back. A web page or
-    /// a PDF opens in a window of its own instead.
+    /// Records text navigation for Back. Web pages and PDFs use the preview mode chosen at launch.
     pub fn visit(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(path.kind(), Kind::Html | Kind::Pdf) {
             return self.open_page(path, window, cx);
@@ -474,8 +707,36 @@ impl Workspace {
         }
     }
 
-    /// Shows a web page, a PDF or a typeset document, in the window that already has it if there is one.
+    /// Reuse a preview in its tab or its own window.
     fn open_page(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.embedded_at_launch {
+            if self.current(cx) == (Page::Preview, Some(path.clone())) {
+                return;
+            }
+            self.hide_preview(cx);
+            if let Some(view) = self.hidden_previews.remove(path) {
+                view.update(cx, |v, cx| {
+                    v.check_disk(cx);
+                    v.set_visible(true, cx);
+                    v.refresh_bar(cx);
+                });
+                self.preview = Some(view);
+            } else {
+                let vault = self.library.read(cx).vault().clone();
+                let main = (window.window_handle(), cx.weak_entity());
+                let client = if cfg!(test) {
+                    None
+                } else {
+                    Client::from_environment()
+                };
+                self.preview =
+                    Some(cx.new(|cx| {
+                        Viewer::new(vault, path.clone(), main, client, true, window, cx)
+                    }));
+            }
+            self.activate(Page::Preview, Some(path.clone()), cx);
+            return;
+        }
         let mut found = false;
         self.for_viewers(cx, |viewer, window, _| {
             if viewer.path() == path {
@@ -511,7 +772,7 @@ impl Workspace {
         let path = path.clone();
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             look::sync(window, cx);
-            cx.new(|cx| Viewer::new(vault, path, main, kamio, window, cx))
+            cx.new(|cx| Viewer::new(vault, path, main, kamio, false, window, cx))
         });
         cx.spawn_in(window, async move |this, cx| {
             let opened = opening.await;
@@ -547,6 +808,10 @@ impl Workspace {
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Note {
+            if let Some(path) = self.pane.read(cx).path().cloned() {
+                self.show(&path, window, cx);
+                return;
+            }
             return self.close_page(window, cx);
         }
         let Some(path) = self.back.last().cloned() else {
@@ -612,7 +877,29 @@ impl Workspace {
             .update(cx, |sidebar, cx| sidebar.moved(from, to, cx));
         let paths: HashMap<&NotePath, &NotePath> =
             moved.notes.iter().map(|(from, to)| (from, to)).collect();
-        for visited in self.back.iter_mut().chain(&mut self.forward) {
+        for (from, to) in &moved.notes {
+            if let Some(view) = self.hidden_previews.remove(from) {
+                view.update(cx, |v, cx| v.moved(to.clone(), window, cx));
+                self.hidden_previews.insert(to.clone(), view);
+            }
+            if let Some(pair) = self.parked.remove(from) {
+                pair.0.update(cx, |p, cx| p.moved(to.clone(), cx));
+                self.parked.insert(to.clone(), pair);
+            }
+        }
+        if let Some(view) = &self.preview {
+            view.update(cx, |v, cx| {
+                if let Some(to) = paths.get(v.path()) {
+                    v.moved((*to).clone(), window, cx)
+                }
+            });
+        }
+        for visited in self
+            .back
+            .iter_mut()
+            .chain(&mut self.forward)
+            .chain(self.tabs.iter_mut().filter_map(|t| t.1.as_mut()))
+        {
             if let Some(to) = paths.get(visited) {
                 *visited = (*to).clone();
             }
@@ -695,6 +982,21 @@ impl Workspace {
                 viewer.close(window, cx);
             }
         });
+        self.tabs.retain(|t| !t.1.as_ref().is_some_and(deletes));
+        self.hidden_previews.retain(|p, _| !deletes(p));
+        self.parked.retain(|p, _| !deletes(p));
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|v| deletes(v.read(cx).path()))
+        {
+            self.preview = None;
+            self.page = Page::Note;
+            if !deletes_open && !self.tabs.is_empty() {
+                self.select_tab(self.tabs.len() - 1, window, cx);
+            }
+        }
+        cx.notify();
         if deletes_open {
             window.set_window_title("Neon");
             self.pane.update(cx, |pane, cx| pane.close_note(window, cx));
@@ -824,6 +1126,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_vim))
             .on_action(cx.listener(Self::check_for_updates))
             .on_action(cx.listener(Self::toggle_updates))
+            .on_action(cx.listener(|this, _: &CloseWindow, w, cx| {
+                if this.tabs.is_empty() {
+                    this.quit(w, cx)
+                } else {
+                    this.close_page(w, cx)
+                }
+            }))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
@@ -838,12 +1147,26 @@ impl Render for Workspace {
                             .size_range(px(180.)..px(480.))
                             .child(self.sidebar.clone()),
                     )
-                    .child(resizable_panel().child(match self.page {
-                        Page::Note => self.pane.clone().into_any_element(),
-                        Page::Publications => self.publications.clone().into_any_element(),
-                        Page::Skills => self.skills.clone().into_any_element(),
-                        Page::Settings => self.settings_page.clone().into_any_element(),
-                    })),
+                    .child(
+                        resizable_panel().child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .child(self.strip(cx))
+                                .child(div().flex_1().min_h_0().child(match self.page {
+                                    Page::Preview => {
+                                        self.preview.clone().unwrap().into_any_element()
+                                    }
+                                    Page::Note => self.pane.clone().into_any_element(),
+                                    Page::Publications => {
+                                        self.publications.clone().into_any_element()
+                                    }
+                                    Page::Skills => self.skills.clone().into_any_element(),
+                                    Page::Settings => self.settings_page.clone().into_any_element(),
+                                })),
+                        ),
+                    ),
             )
     }
 }
@@ -928,8 +1251,7 @@ pub fn run(settings: Settings) -> neon_vault::Result<()> {
                 KeyBinding::new("ctrl-cmd-left", Back, None),
                 KeyBinding::new("ctrl-cmd-right", Forward, None),
                 KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-w", Quit, None),
-                KeyBinding::new("cmd-w", CloseWindow, Some("Viewer")),
+                KeyBinding::new("cmd-w", CloseWindow, None),
             ]);
             cx.set_menus(menus(&settings));
             match library {
@@ -979,6 +1301,7 @@ pub(crate) fn show(library: Library, settings: Settings, cx: &mut App) {
         window_min_size: Some(size(px(560.), px(360.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Neon".into()),
+            appears_transparent: true,
             ..TitlebarOptions::default()
         }),
         ..WindowOptions::default()
@@ -1206,6 +1529,40 @@ mod tests {
         fixture.act(cx, |window, cx| window.click("unlink:weekly-review", cx));
         assert!(!link.is_symlink());
         assert!(folder.join("weekly-review/SKILL.md").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn files_and_settings_share_tabs(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("A.md", "first"), ("B.md", "second")]);
+        fixture.act(cx, |w, cx| w.click("note:A.md", cx));
+        fixture.act(cx, |w, cx| w.input("Edited ", cx));
+        fixture.act(cx, |w, cx| w.click("note:B.md", cx));
+        fixture.act(cx, |w, cx| w.click("settings", cx));
+        fixture.act(cx, |w, cx| w.click("tab-0", cx));
+        assert_eq!(fixture.open_note(cx).as_deref(), Some("A.md"));
+        assert_eq!(fixture.read("A.md"), "Edited first");
+        fixture.act(cx, |w, cx| w.click("tab-2", cx));
+        fixture.act(cx, |w, cx| w.click("close-tab-2", cx));
+        assert_eq!(fixture.open_note(cx).as_deref(), Some("B.md"));
+        fixture.act(cx, |w, cx| w.click("inbox-tab", cx));
+        fixture.run(cx, |ws, _, _| assert_eq!(ws.page, Page::Publications));
+    }
+
+    #[gpui_kit::test]
+    fn embedded_previews_share_the_main_window(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("Inbox/Web.html", "<p>Hi</p>")]);
+        fixture.run(cx, |ws, w, cx| {
+            ws.settings.embedded_at_launch = true;
+            ws.visit(&note("Inbox/Web.html"), w, cx);
+            assert_eq!(ws.page, Page::Preview);
+        });
+        fixture.act(cx, |w, cx| w.click("settings", cx));
+        fixture.act(cx, |w, cx| w.click("popup", cx));
+        fixture.act(cx, |w, cx| w.click("tab-0", cx));
+        fixture.run(cx, |ws, _, _| assert_eq!(ws.page, Page::Preview));
+        fixture.act(cx, |w, cx| w.click("close-tab-0", cx));
+        assert_eq!(cx.windows().len(), 1);
+        fixture.run(cx, |ws, _, _| assert!(ws.preview.is_none()));
     }
 
     #[gpui_kit::test]

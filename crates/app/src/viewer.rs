@@ -41,6 +41,7 @@ pub struct Viewer {
     bar: Option<Entity<PublishBar>>,
     /// The window to ask about quitting, since it may hold unsaved text.
     main: (AnyWindowHandle, WeakEntity<Workspace>),
+    embedded: bool,
     focus: FocusHandle,
     _links: Task<()>,
 }
@@ -51,6 +52,7 @@ impl Viewer {
         path: NotePath,
         main: (AnyWindowHandle, WeakEntity<Workspace>),
         kamio: Option<Client>,
+        embedded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -83,15 +85,18 @@ impl Viewer {
             problem: None,
             typesetting: Task::ready(()),
             main,
+            embedded,
             focus: cx.focus_handle(),
             _links: asking,
         };
-        let closing = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            closing
-                .update(cx, |viewer, cx| viewer.close(window, cx))
-                .is_err()
-        });
+        if !embedded {
+            let closing = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                closing
+                    .update(cx, |viewer, cx| viewer.close(window, cx))
+                    .is_err()
+            });
+        }
         viewer.load(cx);
         viewer.refresh_bar(cx);
         viewer.show(links, window, cx);
@@ -116,13 +121,24 @@ impl Viewer {
         .detach();
     }
 
+    pub fn set_visible(&self, visible: bool, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = &self.view {
+            view.read(cx).set_visible(visible).ok();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (visible, cx);
+    }
+
     pub fn path(&self) -> &NotePath {
         &self.path
     }
 
     /// Follows the file to a new place.
     pub fn moved(&mut self, path: NotePath, window: &mut Window, cx: &mut Context<Self>) {
-        window.set_window_title(path.name());
+        if !self.embedded {
+            window.set_window_title(path.name());
+        }
         if let Some(bar) = &self.bar {
             bar.update(cx, |bar, _| bar.moved(path.clone()));
         }
@@ -302,16 +318,25 @@ impl Render for Viewer {
             .size_full()
             .flex()
             .flex_col()
-            .key_context("Viewer")
-            .when(self.view_is_missing(), |shown| {
-                shown.track_focus(&self.focus)
+            .when(!self.embedded, |shown| {
+                shown
+                    .key_context("Viewer")
+                    .when(self.view_is_missing(), |shown| {
+                        shown.track_focus(&self.focus)
+                    })
+                    .on_action(
+                        cx.listener(|this, _: &CloseWindow, window, cx| this.close(window, cx)),
+                    )
+                    .on_action(|_: &Minimize, window, _| window.minimize_window())
+                    .on_action(cx.listener(Self::quit))
             })
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.close(window, cx)))
-            .on_action(|_: &Minimize, window, _| window.minimize_window())
-            .on_action(cx.listener(Self::quit))
             .bg(theme.background)
             .text_color(theme.foreground)
-            .children(self.bar.clone().filter(|_| self.shown.is_some()))
+            .children(
+                self.bar
+                    .clone()
+                    .filter(|_| self.shown.is_some() && !crate::sidebar::in_inbox(&self.path)),
+            )
             .children(
                 self.problem
                     .clone()

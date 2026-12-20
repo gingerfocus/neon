@@ -888,47 +888,12 @@ impl Pane {
         )
     }
 
-    fn preview(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn preview(&mut self, cx: &mut Context<Self>) {
         if self.write(cx)
             && let Some(path) = self.path().cloned()
         {
             cx.emit(PaneEvent::Preview(path));
         }
-    }
-
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
-        let (name, folder) = self
-            .path()
-            .map(|path| (path.name().to_owned(), path.folder().replace('/', " › ")))
-            .unwrap_or_default();
-        let state = if self.edited { "Edited" } else { "" };
-        let typeset = self.path().is_some_and(|path| path.kind() == Kind::Typst);
-        div()
-            .h(px(44.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px(px(24.))
-            .text_size(px(13.))
-            .when(!folder.is_empty(), |row| {
-                row.child(div().min_w_0().truncate().text_color(muted).child(folder))
-                    .child(div().flex_none().text_color(muted).child("›"))
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .child(div().ml_auto().text_color(muted).child(state))
-            .children(typeset.then(|| {
-                pane_button(&cx.entity(), "preview", "Preview", |pane, _, cx| {
-                    pane.preview(cx);
-                })
-            }))
     }
 
     fn note(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -937,7 +902,6 @@ impl Pane {
             .test_support()
             .flex_1()
             .min_h_0()
-            // The editor insets its text by 12 px; the header starts at 24.
             .pl(px(12.))
             .child(
                 Editor::new(&self.editor)
@@ -950,7 +914,6 @@ impl Pane {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.header(cx))
             .children(self.banner_row(cx))
             .child(body)
             .children(self.status_line(cx))

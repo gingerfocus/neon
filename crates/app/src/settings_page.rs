@@ -18,10 +18,12 @@ use crate::{look, settings::Appearance};
 pub enum Action {
     /// The user chose how Neon looks. It is already shown.
     Appearance(Appearance),
+    Browser(bool),
     Close,
 }
 
 pub struct SettingsPage {
+    embedded: bool,
     appearance: Appearance,
     /// The shell command that connects an agent.
     command: SharedString,
@@ -31,8 +33,9 @@ pub struct SettingsPage {
 impl EventEmitter<Action> for SettingsPage {}
 
 impl SettingsPage {
-    pub fn new(appearance: Appearance) -> Self {
+    pub fn new(appearance: Appearance, embedded: bool) -> Self {
         Self {
+            embedded,
             appearance,
             command: mcp_command(std::env::current_exe().ok().as_deref()).into(),
             copied: false,
@@ -177,6 +180,26 @@ impl Render for SettingsPage {
             )
             .child(self.theme(cx))
             .child(self.agents(cx))
+            .child(
+                section("Browser", "Changes take effect after restarting Neon.", cx).child(
+                    ButtonGroup::new("browser").small().outline().children(
+                        [
+                            ("popup", "Pop-up window", false),
+                            ("embedded", "Embedded tab", true),
+                        ]
+                        .map(|(id, label, on)| {
+                            Button::new(id)
+                                .label(label)
+                                .selected(self.embedded == on)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.embedded = on;
+                                    cx.emit(Action::Browser(on));
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+                ),
+            )
     }
 }
 

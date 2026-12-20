@@ -611,7 +611,9 @@ impl Sidebar {
             .unwrap_or_default();
         div()
             .h(px(40.))
+            .window_control_area(gpui_kit::WindowControlArea::Drag)
             .px(px(12.))
+            .when(cfg!(target_os = "macos"), |row| row.pl(px(80.)))
             .flex_none()
             .flex()
             .items_center()
@@ -700,6 +702,10 @@ impl Sidebar {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(muted)
             .child(label)
+            .when(!files, |row| {
+                row.cursor_pointer()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Publications)))
+            })
             .when(files, |row| {
                 row.child(buttons)
                     .drag_over::<DraggedItem>(move |style, dragged, _, _| {
@@ -1293,7 +1299,7 @@ fn folder_of(path: &NotePath) -> FolderPath {
     FolderPath::new(path.folder()).unwrap_or_default()
 }
 
-fn in_inbox(path: &NotePath) -> bool {
+pub(crate) fn in_inbox(path: &NotePath) -> bool {
     FolderPath::new(INBOX).is_ok_and(|inbox| inbox.holds(path.as_str()))
 }
 
