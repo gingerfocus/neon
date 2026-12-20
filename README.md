@@ -1,5 +1,4 @@
-# Neon
-![Neon Banner Logo](./etc/branding/logo.jpg)
+# <img src="./etc/branding/icon.svg" alt="" width="40" align="center"> Neon
 
 A fast, native Markdown vault for researchers who work with AI agents.
 
@@ -84,6 +83,13 @@ The text takes Vim keys. Turn them off with View › Vim Keys; Neon remembers it
 
 There are no macros, marks, folds or block selection yet.
 
+## Appearance and syntax highlighting
+
+Neon shares [Kamio’s orange palette](./etc/branding/) in both themes.
+The editor highlights Markdown headings, lists, links, emphasis and code.
+A fenced block tagged `typ` or `typst` uses the same highlighting as a
+`.typ` file.
+
 ## Settings
 
 Open **Settings** in the sidebar, or press ⌘, to choose the theme and to copy the command
@@ -119,10 +125,10 @@ Web pages, PDFs and previews need a Mac for now.
 
 ## Typst
 
-A `.typ` file opens as text. **Preview**, above it, shows it typeset in a window like a
-web page's, and follows each change you or an agent saves. A mistake is shown above the
-last good version, with its line. Agents can publish Typst too, and it is linked as
-`[[Paper.typ]]`.
+A `.typ` file opens with highlighting for markup, code and math. **Preview**
+shows the typeset document and follows each change you or an agent saves.
+If Typst finds a mistake, Neon shows the error and line number above the
+last good version. Agents can publish Typst too. Link to it with `[[Paper.typ]]`.
 
 The preview uses Typst's own HTML output, which is
 [unfinished](https://github.com/typst/typst/issues/5512): text, equations, tables, figures

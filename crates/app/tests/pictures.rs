@@ -26,12 +26,11 @@ still open; see [[Atmosphere model]].
 
 ## Method
 
-1. Integrate the planar problem with a *fixed* step.
+1. Integrate the planar problem with a *fixed* step of `10 s`.
 2. Compare the **energy drift** against the analytic orbit.
 
-```python
-def drift(e0, e1):
-    return abs(e1 - e0) / abs(e0)
+```typst
+#let drift(start, end) = calc.abs(end - start) / start
 ```
 
 | Step (s) | Drift    | Time (s) |
@@ -41,7 +40,7 @@ def drift(e0, e1):
 
 ## Open questions
 
-- Does the split burn survive a real engine's start-up transient?
+- [ ] Does the split burn survive a real engine's start-up transient?
 - Source data: <https://ssd.jpl.nasa.gov/horizons/>
 ";
 
@@ -63,6 +62,42 @@ fn main() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Research");
     let report = fill(&root);
+    let paper = NotePath::new("Projects/Orbits/Transfer.typ").unwrap();
+    Vault::open(&root)
+        .unwrap()
+        .create(
+            &paper,
+            r#"#set text(size: 11pt)
+#let mission = "Orbital transfer"
+#let radius = 6800
+
+= Flight notes <flight>
+
+We split the *burn* in two and held the time step _fixed_.
+The circular speed at radius $r$ is
+
+$ v = sqrt(mu / r) $
+
+== Method
+
+// Compare each integration step with the initial orbit.
+#let drift(start, end) = calc.abs(end - start) / start
+
+- Run the simulation at `10 s` intervals.
+- Compare the energy drift with @flight.
+
+#figure(
+  table(
+    columns: 2,
+    [Step], [Energy drift],
+    [10 s], [1.2e-7],
+    [60 s], [8.8e-6],
+  ),
+  caption: [Results for #mission],
+)
+"#,
+        )
+        .unwrap();
     for (mode, name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
         cx.update(|cx| Theme::change(mode, None, cx));
         picture(
@@ -72,6 +107,14 @@ fn main() {
             Some(&report),
             None,
             Some(open_folders),
+        );
+        picture(
+            &mut cx,
+            &root,
+            &folder.join(format!("typst-{name}.png")),
+            Some(&paper),
+            None,
+            None,
         );
     }
     cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));

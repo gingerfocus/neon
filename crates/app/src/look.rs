@@ -1,10 +1,13 @@
-//! Neon's colours and icons. The colours come from the app's icon: plum on lavender.
+//! Neon's colours and icons. The orange and dark surfaces match Kamio.
 
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, rc::Rc, sync::Once};
 
 use gpui_kit::{
     App, AssetSource, Global, SharedString, Window, WindowAppearance,
-    component::{Theme, ThemeConfig, ThemeMode},
+    component::{
+        Theme, ThemeConfig, ThemeMode,
+        highlighter::{GrammarConfig, LanguageRegistry},
+    },
 };
 
 use crate::settings::Appearance;
@@ -16,6 +19,11 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path == "neon.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../etc/branding/icon.svg"
+            ))));
+        }
         match Extra.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => gpui_kit::assets::Assets.load(path),
@@ -25,6 +33,9 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
         let mut found = gpui_kit::assets::Assets.list(path)?;
         found.extend(Extra.list(path)?);
+        if "neon.svg".starts_with(path) {
+            found.push("neon.svg".into());
+        }
         Ok(found)
     }
 }
@@ -32,6 +43,29 @@ impl AssetSource for Assets {
 /// Starts the toolkit with Neon's colours, for light and for dark.
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
+    // The registry is shared by all app contexts, including in tests.
+    static LANGUAGES: Once = Once::new();
+    LANGUAGES.call_once(|| {
+        let typst = GrammarConfig::new(
+            "typst",
+            tree_sitter_typst::LANGUAGE.into(),
+            vec![],
+            include_str!("typst.scm"),
+            tree_sitter_typst::INJECTIONS_QUERY,
+            "",
+        );
+        let registry = LanguageRegistry::singleton();
+        registry.register("typst", &typst);
+        registry.register("typ", &typst);
+
+        // Extend the bundled Markdown queries, keeping inline and fenced injections.
+        let mut markdown = registry
+            .language("markdown")
+            .expect("bundled Markdown grammar");
+        markdown.highlights =
+            format!("{}\n{}", markdown.highlights, include_str!("markdown.scm")).into();
+        registry.register("markdown", &markdown);
+    });
     let [light, dark] = themes();
     let mode = Theme::global(cx).mode;
     let theme = Theme::global_mut(cx);
@@ -78,7 +112,7 @@ fn themes() -> [ThemeConfig; 2] {
 mod tests {
     use gpui_kit::{
         Hsla, Rgba, TestAppContext,
-        component::{ActiveTheme as _, ThemeMode},
+        component::{ActiveTheme as _, ThemeMode, highlighter::SyntaxHighlighter, input::Rope},
     };
 
     use super::*;
@@ -105,7 +139,67 @@ mod tests {
         for icon in Extra.list("").unwrap() {
             assert!(Assets.load(&icon).unwrap().is_some(), "{icon}");
         }
+        assert!(Assets.load("neon.svg").unwrap().is_some());
         assert!(Assets.load("icons/folder.svg").unwrap().is_some());
+    }
+
+    #[gpui_kit::test]
+    fn both_languages_use_the_active_palette(cx: &mut TestAppContext) {
+        cx.update(init);
+        let check = |cx: &mut TestAppContext, language, source: &str, tokens: &[(&str, &str)]| {
+            let mut parser = SyntaxHighlighter::new(language);
+            assert_eq!(parser.language().as_ref(), language);
+            parser.update(None, &Rope::from(source), None);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                cx.update(|cx| Theme::change(mode, None, cx));
+                cx.read(|cx| {
+                    let palette = cx.theme().highlight_theme.as_ref();
+                    let styles = parser.styles(&(0..source.len()), palette);
+                    for &(token, name) in tokens {
+                        let index = source.find(token).unwrap();
+                        let expected = palette.style(name).unwrap().color.unwrap();
+                        let found = styles
+                            .iter()
+                            .find(|(range, _)| range.contains(&index))
+                            .and_then(|(_, style)| style.color);
+                        assert_eq!(found, Some(expected), "{language} {token} in {mode:?}");
+                    }
+                });
+            }
+        };
+        check(
+            cx,
+            "markdown",
+            "# Notes\n\n- [x] `code` and [site](https://example.org)\n\n\
+             | Tasks |\n| --- |\n| Done |\n\n```typst\n#let x = 42\n```\n",
+            &[
+                ("Notes", "title"),
+                ("- ", "punctuation.list_marker"),
+                ("[x]", "string"),
+                ("Tasks", "title"),
+                ("typst", "label"),
+                ("code", "text.code.span"),
+                ("site", "link_text"),
+                ("https", "link_uri"),
+                ("let", "keyword"),
+                ("42", "number"),
+            ],
+        );
+        check(
+            cx,
+            "typst",
+            "= Notes\n// comment\n#let n = 42\n#text(size: 12pt)[Hello]\n#let s = \"abc\"\n$x^2$\n",
+            &[
+                ("Notes", "title"),
+                ("comment", "comment"),
+                ("let", "keyword"),
+                ("42", "number"),
+                ("text", "function"),
+                ("size", "property"),
+                ("abc", "string"),
+                ("x^", "variable"),
+            ],
+        );
     }
 
     #[gpui_kit::test]
@@ -115,6 +209,16 @@ mod tests {
             cx.update(|cx| Theme::change(mode, None, cx));
             cx.read(|cx| {
                 let theme = cx.theme();
+                let syntax = &theme.highlight_theme.style.syntax;
+                let entries = serde_json::to_value(syntax).unwrap();
+                for name in entries.as_object().unwrap().keys() {
+                    if let Some(text) = syntax.style(name).and_then(|style| style.color) {
+                        for behind in [theme.background, theme.sidebar] {
+                            let found = contrast(text, behind);
+                            assert!(found >= 4.5, "{name} in {mode:?}: {found}");
+                        }
+                    }
+                }
                 for (what, text, behind) in [
                     ("text", theme.foreground, theme.background),
                     ("muted", theme.muted_foreground, theme.background),

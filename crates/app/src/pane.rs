@@ -206,6 +206,7 @@ impl Pane {
         self.current.replace(Some(path.clone()));
         let language = match path.kind() {
             Kind::Markdown => "markdown",
+            Kind::Typst => "typst",
             _ => "text",
         };
         self.editor
@@ -487,7 +488,8 @@ impl Pane {
     fn relink_now(&mut self, cx: &mut Context<Self>) {
         let text = self.text(cx);
         let is_note = |path: &NotePath| path.kind() == Kind::Markdown;
-        let spans = if self.path().is_some_and(is_note) {
+        let markdown = self.path().is_some_and(is_note);
+        let spans = if markdown {
             self.library.read(cx).spans(&text)
         } else {
             Vec::new()
@@ -501,13 +503,15 @@ impl Pane {
             .map(|span| TextDecoration::new(span.range, link_style(span.resolves, link, muted)))
             .collect();
         self.links.set(decorations, cx);
-        let front = neon_vault::front_matter(&text).map(|front| {
-            let quiet = HighlightStyle {
-                color: Some(muted),
-                ..HighlightStyle::default()
-            };
-            TextDecoration::new(0..front.len(), quiet)
-        });
+        let front = neon_vault::front_matter(&text)
+            .filter(|_| markdown)
+            .map(|front| {
+                let quiet = HighlightStyle {
+                    color: Some(muted),
+                    ..HighlightStyle::default()
+                };
+                TextDecoration::new(0..front.len(), quiet)
+            });
         self.front.set(front.into_iter().collect(), cx);
     }
 
@@ -998,7 +1002,7 @@ mod tests {
     }
 
     fn setup(cx: &mut TestAppContext, notes: &[(&str, &str)]) -> Fixture {
-        cx.update(gpui_kit::init);
+        cx.update(crate::look::init);
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in notes {
             write_file(dir.path(), name, text.as_bytes());
@@ -1146,6 +1150,22 @@ mod tests {
         assert_eq!(found(at("http://x")), Some("http://x.org/"));
         assert_eq!(found(at("the é")), None);
         assert_eq!(found(text.len()), None);
+    }
+
+    #[gpui_kit::test]
+    fn changing_documents_switches_the_editor_grammar(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("A.md", "# Title"), ("B.typ", "= Title")]);
+        for (path, language) in [
+            ("A.md", "markdown"),
+            ("B.typ", "typst"),
+            ("A.md", "markdown"),
+        ] {
+            assert!(fixture.open(cx, path));
+            fixture.with_pane(cx, |pane, _, cx| {
+                assert_eq!(pane.editor.read(cx).language_name().as_ref(), language);
+            });
+            assert!(!fixture.edited(cx));
+        }
     }
 
     #[gpui_kit::test]

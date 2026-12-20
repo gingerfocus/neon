@@ -617,6 +617,8 @@ impl Sidebar {
             .flex_none()
             .flex()
             .items_center()
+            .gap_2()
+            .child(gpui_kit::img("neon.svg").size(px(24.)).flex_none())
             .child(
                 div()
                     .min_w_0()
@@ -736,7 +738,8 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> impl Styled + StatefulInteractiveElement + ParentElement + IntoElement + use<> {
         let theme = cx.theme();
-        let (hover, accent_text, ring) = (
+        let (hover, selected_bg, accent_text, ring) = (
+            theme.muted,
             theme.sidebar_accent,
             theme.sidebar_accent_foreground,
             theme.ring,
@@ -759,8 +762,8 @@ impl Sidebar {
             .items_center()
             .gap_1()
             .min_w_0()
-            .hover(move |style| style.bg(hover))
-            .when(selected, |row| row.bg(hover).text_color(accent_text))
+            .when(!selected, |row| row.hover(move |style| style.bg(hover)))
+            .when(selected, |row| row.bg(selected_bg).text_color(accent_text))
     }
 
     fn folder_row(
