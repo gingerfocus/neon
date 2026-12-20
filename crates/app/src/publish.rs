@@ -209,7 +209,7 @@ impl PublishBar {
         let token = token.read(cx).value().to_string();
         self.ask(
             "Signing in…",
-            move |kamio| kamio.sign_in(&token),
+            move |kamio| kamio.sign_in(&token).map(|_| ()),
             |this, (), window, cx| this.publish(window, cx),
             window,
             cx,
@@ -538,7 +538,13 @@ pub(crate) mod tests {
         });
         let asked = served.join().unwrap();
         assert!(asked[1].contains(r#"{"token":"right"}"#));
-        assert!(asked[2].contains("auth_token=session"), "{}", asked[2]);
+        assert!(
+            asked[2]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer session"),
+            "{}",
+            asked[2]
+        );
     }
 
     #[gpui_kit::test]

@@ -16,12 +16,12 @@ const MAX_LIMIT: usize = 100;
 /// The most lines one list shows before it says how many more there are.
 const LIST_LIMIT: usize = 500;
 
-type Arguments = Map<String, Value>;
-type Outcome = Result<Vec<String>, Failed>;
-type Handler = fn(&Vault, &Arguments) -> Outcome;
+pub(crate) type Arguments = Map<String, Value>;
+pub(crate) type Outcome = Result<Vec<String>, Failed>;
 
 /// A call that failed, with the text the agent should read.
-struct Failed(String);
+#[derive(Debug)]
+pub(crate) struct Failed(pub(crate) String);
 
 impl From<VaultError> for Failed {
     fn from(error: VaultError) -> Self {
@@ -30,7 +30,7 @@ impl From<VaultError> for Failed {
 }
 
 pub fn definitions() -> Value {
-    json!([
+    let mut all = vec![
         tool(
             "search",
             "Search notes",
@@ -124,7 +124,9 @@ pub fn definitions() -> Value {
             &["note", "revision", "body"],
             annotations(false, true, false),
         ),
-    ])
+    ];
+    all.extend(crate::kamio::definitions());
+    Value::Array(all)
 }
 
 fn tool(
@@ -158,18 +160,42 @@ fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
     })
 }
 
+/// Runs a tool that does not require an open vault.
+pub fn call_kamio_only(name: &str, arguments: &Arguments) -> Value {
+    let outcome = match crate::kamio::default_client() {
+        Ok(client) => match name {
+            "kamio_status" => crate::kamio::status(&client, arguments),
+            "kamio_links_list" => crate::kamio::links_list(&client, arguments),
+            "kamio_links_add" => crate::kamio::links_add(&client, arguments),
+            "kamio_links_delete" => crate::kamio::links_delete(&client, arguments),
+            _ => Err(Failed(format!("Unknown tool: {name}"))),
+        },
+        Err(err) => Err(err),
+    };
+    to_result(outcome)
+}
+
 /// Runs a tool. `None` when no tool has that name.
 pub fn call(vault: &Vault, name: &str, arguments: &Arguments) -> Option<Value> {
-    let run: Handler = match name {
-        "search" => search,
-        "read" => read,
-        "links" => links,
-        "list" => list,
-        "publish" => publish,
-        "update" => update,
+    let outcome = match name {
+        "search" => search(vault, arguments),
+        "read" => read(vault, arguments),
+        "links" => links(vault, arguments),
+        "list" => list(vault, arguments),
+        "publish" => publish(vault, arguments),
+        "update" => update(vault, arguments),
+        "kamio_publish_page" => crate::kamio::default_client()
+            .and_then(|client| crate::kamio::publish_page(vault, &client, arguments)),
+        "kamio_status" | "kamio_links_list" | "kamio_links_add" | "kamio_links_delete" => {
+            return Some(call_kamio_only(name, arguments));
+        }
         _ => return None,
     };
-    let (texts, is_error) = match run(vault, arguments) {
+    Some(to_result(outcome))
+}
+
+fn to_result(outcome: Outcome) -> Value {
+    let (texts, is_error) = match outcome {
         Ok(texts) => (texts, false),
         Err(Failed(text)) => (vec![text], true),
     };
@@ -177,7 +203,7 @@ pub fn call(vault: &Vault, name: &str, arguments: &Arguments) -> Option<Value> {
         .into_iter()
         .map(|text| json!({"type": "text", "text": text}))
         .collect();
-    Some(json!({"content": content, "isError": is_error}))
+    json!({"content": content, "isError": is_error})
 }
 
 /// The result of a call that could not run.
@@ -186,10 +212,10 @@ pub fn failed(message: &str) -> Value {
 }
 
 /// The arguments of one call, checked against what the tool takes.
-struct Args<'a>(&'a Arguments);
+pub(crate) struct Args<'a>(&'a Arguments);
 
 impl<'a> Args<'a> {
-    fn new(arguments: &'a Arguments, allowed: &[&str]) -> Result<Self, Failed> {
+    pub(crate) fn new(arguments: &'a Arguments, allowed: &[&str]) -> Result<Self, Failed> {
         match arguments
             .keys()
             .find(|key| !allowed.contains(&key.as_str()))
@@ -202,7 +228,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn text(&self, key: &str) -> Result<&'a str, Failed> {
+    pub(crate) fn text(&self, key: &str) -> Result<&'a str, Failed> {
         match self.0.get(key) {
             Some(Value::String(text)) => Ok(text),
             Some(_) => Err(Failed(format!("`{key}` must be text"))),
@@ -210,7 +236,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn optional_text(&self, key: &str) -> Result<Option<&'a str>, Failed> {
+    pub(crate) fn optional_text(&self, key: &str) -> Result<Option<&'a str>, Failed> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(_) => self.text(key).map(Some),
@@ -228,7 +254,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn strings(&self, key: &str) -> Result<Vec<String>, Failed> {
+    pub(crate) fn strings(&self, key: &str) -> Result<Vec<String>, Failed> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::Array(items)) => items
@@ -464,7 +490,7 @@ fn update(vault: &Vault, arguments: &Arguments) -> Outcome {
 
 /// The note a name, path or `[[link]]` refers to, or a message for the agent when
 /// it is missing or ambiguous.
-fn resolve(vault: &Vault, given: &str) -> Result<NotePath, Failed> {
+pub(crate) fn resolve(vault: &Vault, given: &str) -> Result<NotePath, Failed> {
     resolve_in(&Names::new(vault.list()?), given)
 }
 
@@ -622,7 +648,19 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["search", "read", "links", "list", "publish", "update"]
+            [
+                "search",
+                "read",
+                "links",
+                "list",
+                "publish",
+                "update",
+                "kamio_status",
+                "kamio_links_list",
+                "kamio_links_add",
+                "kamio_links_delete",
+                "kamio_publish_page",
+            ]
         );
         for tool in definitions.as_array().unwrap() {
             let schema = &tool["inputSchema"];
@@ -636,8 +674,9 @@ mod tests {
                     tool["name"]
                 );
             }
+            let expected_open_world = tool["name"].as_str().unwrap().starts_with("kamio_");
             assert_eq!(
-                tool["annotations"]["openWorldHint"], false,
+                tool["annotations"]["openWorldHint"], expected_open_world,
                 "{}",
                 tool["name"]
             );

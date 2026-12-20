@@ -159,13 +159,19 @@ fn from_json(value: &Value) -> Option<Record> {
         },
         address: Address {
             name: text("name")?.to_owned(),
-            // The app opens it, so it must lead to the web and nowhere else.
-            url: text("url")
-                .filter(|url| url.starts_with("https://"))?
-                .to_owned(),
+            // The app opens it, so it must lead to https or a loopback Kamio server.
+            url: text("url").filter(|url| allowed_url(url))?.to_owned(),
             text: Revision::from_hex(text("sha256")?),
         },
     })
+}
+
+fn allowed_url(url: &str) -> bool {
+    url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://127.0.0.1/")
+        || url.starts_with("http://localhost:")
+        || url.starts_with("http://localhost/")
 }
 
 #[cfg(test)]

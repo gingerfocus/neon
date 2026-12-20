@@ -201,12 +201,19 @@ fn call_tool(vault: &Find, params: &Map<String, Value>) -> Result<Value, Failure
         Some(Value::Object(arguments)) => arguments,
         Some(_) => return Err(invalid_params("arguments must be an object")),
     };
-    let vault = match vault() {
-        Ok(vault) => vault,
-        Err(message) => return Ok(tools::failed(&message)),
+    let result = match name {
+        "kamio_status" | "kamio_links_list" | "kamio_links_add" | "kamio_links_delete" => {
+            return Ok(tools::call_kamio_only(name, arguments));
+        }
+        _ => {
+            let vault = match vault() {
+                Ok(vault) => vault,
+                Err(message) => return Ok(tools::failed(&message)),
+            };
+            tools::call(&vault, name, arguments)
+        }
     };
-    tools::call(&vault, name, arguments)
-        .ok_or_else(|| invalid_params(format!("Unknown tool: {name}")))
+    result.ok_or_else(|| invalid_params(format!("Unknown tool: {name}")))
 }
 
 fn server_info() -> Value {
@@ -365,7 +372,7 @@ mod tests {
     #[test]
     fn legacy_tools_list_has_no_modern_fields() {
         let reply = reply(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
-        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(6));
+        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(11));
         assert!(reply["result"].get("ttlMs").is_none());
         assert!(reply["result"].get("resultType").is_none());
     }

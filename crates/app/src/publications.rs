@@ -124,6 +124,13 @@ impl Publications {
         }
     }
 
+    pub fn set_client(&mut self, client: Option<Client>, cx: &mut Context<Self>) {
+        self.client = client;
+        self.remote = None;
+        self.problem = None;
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_local(cx);
         self.run(Operation::Refresh, |_| Ok(()), window, cx);
@@ -353,7 +360,12 @@ impl Render for Publications {
                                 let value = field.read(cx).value().to_string();
                                 this.run(
                                     Operation::SignIn,
-                                    move |client| client.sign_in(&value).map_err(|e| e.to_string()),
+                                    move |client| {
+                                        client
+                                            .sign_in(&value)
+                                            .map(|_| ())
+                                            .map_err(|e| e.to_string())
+                                    },
                                     window,
                                     cx,
                                 );

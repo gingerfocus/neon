@@ -141,8 +141,32 @@ impl Settings {
         self.set("skills", Value::String(folder.to_owned()))
     }
 
+    /// Configured Kamio server origin, if overridden (otherwise default `https://kamio.ink`).
+    pub fn kamio_server(&self) -> Option<String> {
+        self.values
+            .get("kamio_server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn set_kamio_server(&mut self, server: Option<&str>) -> io::Result<()> {
+        match server.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(server) => self.set("kamio_server", Value::String(server.to_owned())),
+            None => {
+                self.values.remove("kamio_server");
+                self.flush()
+            }
+        }
+    }
+
     fn set(&mut self, key: &str, value: Value) -> io::Result<()> {
         self.values.insert(key.to_owned(), value);
+        self.flush()
+    }
+
+    fn flush(&self) -> io::Result<()> {
         let Some(file) = &self.file else {
             return Ok(());
         };

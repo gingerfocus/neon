@@ -64,6 +64,7 @@ impl Item {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarEvent {
     Publications,
+    Bookmarks,
     Skills,
     Settings,
     Open(NotePath),
@@ -1052,7 +1053,11 @@ impl Render for Sidebar {
                         ),
                     )
                     .child(
-                        page_button("skills", "Skills", IconName::BookOpen)
+                        page_button("bookmarks", "Bookmarks", IconName::BookOpen)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Bookmarks))),
+                    )
+                    .child(
+                        page_button("skills", "Skills", IconName::FileText)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Skills))),
                     )
                     .child(
