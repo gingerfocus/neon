@@ -86,6 +86,18 @@ fn pdf_with(vault: &Vault, path: &NotePath, packages: &SystemPackages) -> Result
 }
 
 fn compile(vault: &Vault, path: &NotePath, packages: &SystemPackages) -> Result<Vec<u8>, String> {
+    let (world, document) = lay_out(vault, path, packages)?;
+    typst_pdf::pdf(&document, &PdfOptions::default()).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(|error| world.describe(error)).collect();
+        lines.join("\n")
+    })
+}
+
+fn lay_out<'a>(
+    vault: &Vault,
+    path: &NotePath,
+    packages: &'a SystemPackages,
+) -> Result<(VaultWorld<'a>, PagedDocument), String> {
     let note = vault.read(path).map_err(|error| error.to_string())?;
     let id = VirtualPath::new(path.as_str())
         .map(|path| RootedPath::new(VirtualRoot::Project, path).intern())
@@ -96,13 +108,13 @@ fn compile(vault: &Vault, path: &NotePath, packages: &SystemPackages) -> Result<
         document: Source::new(id, note.text),
         files: Mutex::default(),
     };
-    typst::compile::<PagedDocument>(&world)
+    let document = typst::compile::<PagedDocument>(&world)
         .output
-        .and_then(|document| typst_pdf::pdf(&document, &PdfOptions::default()))
         .map_err(|errors| {
             let lines: Vec<String> = errors.iter().map(|error| world.describe(error)).collect();
             lines.join("\n")
-        })
+        })?;
+    Ok((world, document))
 }
 
 /// A vault as Typst sees it: `/` is the vault's folder.
@@ -232,9 +244,42 @@ mod tests {
     use std::{os::unix::fs::symlink, sync::Arc};
 
     use tempfile::TempDir;
+    use typst::layout::{Frame, FrameItem};
     use typst_kit::packages::{FsPackages, UniversePackages};
 
     use super::*;
+
+    #[derive(Default)]
+    struct Seen {
+        text: String,
+        shapes: usize,
+        images: usize,
+    }
+
+    fn inspect(frame: &Frame, seen: &mut Seen) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(group) => inspect(&group.frame, seen),
+                FrameItem::Text(text) => seen.text.push_str(&text.text),
+                FrameItem::Shape(..) => seen.shapes += 1,
+                FrameItem::Image(..) => seen.images += 1,
+                FrameItem::Link(..) | FrameItem::Tag(..) => {}
+            }
+        }
+    }
+
+    fn laid_out(vault: &Vault, path: &str, packages: &SystemPackages) -> (PagedDocument, Seen) {
+        let (_, document) = lay_out(vault, &NotePath::new(path).unwrap(), packages).unwrap();
+        let mut seen = Seen::default();
+        for page in document.pages() {
+            inspect(&page.frame, &mut seen);
+        }
+        (document, seen)
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle)
+    }
 
     fn vault(files: &[(&str, &str)]) -> (TempDir, Vault) {
         let dir = tempfile::tempdir().unwrap();
@@ -269,9 +314,18 @@ mod tests {
         let bytes = made(&vault).unwrap();
         assert!(bytes.starts_with(b"%PDF-"));
         assert!(
-            bytes.windows(b"Orbits".len()).any(|w| w == b"Orbits"),
+            contains_bytes(&bytes, b"Orbits"),
             "missing document title in PDF"
         );
+        let (_, seen) = laid_out(&vault, "Work/Doc.typ", &PACKAGES);
+        for part in ["Orbits", "Kepler", "Data here", "𝐸=𝑚𝑐2"] {
+            assert!(
+                seen.text.contains(part),
+                "missing {part:?} in {:?}",
+                seen.text
+            );
+        }
+        assert_eq!(seen.images, 1, "expected dot.svg image frame");
     }
 
     #[test]
@@ -287,8 +341,25 @@ mod tests {
         let bytes = made(&vault).unwrap();
         assert!(bytes.starts_with(b"%PDF-"));
         assert!(
-            bytes.windows(b"Drawing".len()).any(|w| w == b"Drawing"),
+            contains_bytes(&bytes, b"Drawing"),
             "missing document title in PDF"
+        );
+        let (document, seen) = laid_out(&vault, "Work/Doc.typ", &PACKAGES);
+        assert_eq!(document.pages().len(), 1);
+        let size = document.pages()[0].frame.size();
+        let width_pt = 9.0 * 72.0 / 2.54;
+        let height_pt = 6.0 * 72.0 / 2.54;
+        assert!((size.x.to_pt() - width_pt).abs() < 0.01, "{size:?}");
+        assert!((size.y.to_pt() - height_pt).abs() < 0.01, "{size:?}");
+        assert!(seen.text.contains("Words"), "{:?}", seen.text);
+        assert!(
+            seen.shapes >= 2,
+            "expected curve and filled box shapes, got {}",
+            seen.shapes
+        );
+        assert!(
+            contains_bytes(&bytes, b"/MediaBox"),
+            "missing /MediaBox in PDF"
         );
     }
 
@@ -370,6 +441,8 @@ mod tests {
         };
         let bytes = made("#import \"@local/hi:0.1.0\": hi\n#hi").unwrap();
         assert!(bytes.starts_with(b"%PDF-"));
+        let (_, seen) = laid_out(&vault, "Doc.typ", &packages);
+        assert!(seen.text.contains("Hi there"), "{:?}", seen.text);
         for path in ["/secret.txt", "link.txt", "../../../../secret.txt"] {
             let text = format!("#import \"@local/hi:0.1.0\": bad\n#bad(\"{path}\")");
             let problem = made(&text).unwrap_err();
