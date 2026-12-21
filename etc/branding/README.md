@@ -6,8 +6,7 @@ apart. Use [the same SVG](icon.svg) in the workspace, on the welcome screen
 and in the Mac app bundle.
 
 Kamio's `sub/kamio-frontend/src/style.css` defines the shared dark palette.
-[Neon's theme](../../crates/app/src/theme.json) adds a light version. Keep
-[Typst previews](../../crates/typst/src/page.css) in step with the editor.
+[Neon's theme](../../crates/app/src/theme.json) adds a light version.
 
 | Role | Dark | Light |
 | --- | --- | --- |

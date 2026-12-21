@@ -1,6 +1,6 @@
 [package]
 name = "neon-typst"
-description = "Turns a vault's Typst documents into web pages"
+description = "Turns a vault's Typst documents into PDFs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,10 @@ workspace = true
 [dependencies]
 jiff.workspace = true
 neon-vault.workspace = true
-# HTML output is unstable and may change in any release, so these are exact.
 typst = "=0.15.1"
 typst-assets = { version = "=0.15.1", features = ["fonts"] }
-typst-html = "=0.15.1"
+typst-layout = "=0.15.1"
+typst-pdf = "=0.15.1"
 # Finds packages where the `typst` command does, and fetches them as it does.
 typst-kit = { version = "=0.15.1", features = ["system-packages"] }
 # The system's TLS, so nothing more is built in.

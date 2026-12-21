@@ -203,9 +203,9 @@ impl Viewer {
             })
         } else {
             cx.background_executor().spawn(async move {
-                let html = neon_typst::page(&vault, &path)?;
-                let revision = Revision::of(&html);
-                Ok((Content::Html(html.into()), revision))
+                let pdf = neon_typst::pdf(&vault, &path)?;
+                let revision = Revision::of_bytes(&pdf);
+                Ok((Content::Pdf(pdf.into()), revision))
             })
         };
         self.typesetting = cx.spawn(async move |this, cx| {
@@ -312,11 +312,15 @@ impl Viewer {
         self.problem = Some("Neon shows web pages and PDFs only on macOS and Linux for now.".into());
     }
 
-    /// The page on screen and the message above it.
+    /// The content on screen and the message above it.
     #[cfg(test)]
-    pub fn shown(&self) -> (String, Option<String>) {
+    pub fn shown(&self) -> (Vec<u8>, Option<String>) {
+        let content = match self.page.content() {
+            Content::Html(text) => text.as_bytes().to_vec(),
+            Content::Pdf(bytes) => bytes.to_vec(),
+        };
         let problem = self.problem.as_ref().map(ToString::to_string);
-        (self.page.text().to_string(), problem)
+        (content, problem)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

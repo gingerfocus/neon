@@ -170,11 +170,8 @@ shows the typeset document and follows each change you or an agent saves.
 If Typst finds a mistake, Neon shows the error and line number above the
 last good version. Agents can publish Typst too. Link to it with `[[Paper.typ]]`.
 
-The preview uses Typst's own HTML output, which is
-[unfinished](https://github.com/typst/typst/issues/5512): text, equations, tables, figures
-and images work, but page layout is left out. What has a fixed width and height, such as
-a drawing from CeTZ, is shown as an image. A document can use other files in the vault, but
-nothing outside it.
+The preview renders the document as a PDF. A document can use other files in the vault,
+but nothing outside it.
 
 Packages such as `@preview/cetz:0.4.2` work as they do with the `typst` command. Neon looks
 in the same folders, so your own `@local` packages work and nothing is downloaded twice, and
@@ -266,7 +263,7 @@ them, so you can also make or delete them yourself.
 |---|---|
 | `crates/vault` | Notes on disk, wikilinks, backlinks, search, moves and the inbox |
 | `crates/kamio` | Signing in to Kamio, publishing a page there and keeping private copies |
-| `crates/typst` | Turning a Typst document into a web page |
+| `crates/typst` | Turning a Typst document into a PDF |
 | `crates/latex` | Turning a LaTeX document into a PDF with the TeX on this computer |
 | `crates/mcp` | `neon-mcp`, the MCP server |
 | `crates/app` | `neon`, the window |

@@ -2402,6 +2402,8 @@ mod tests {
     #[gpui_kit::test]
     fn a_typst_document_opens_as_text_and_its_preview_follows_it(cx: &mut TestAppContext) {
         let fixture = setup(cx, &[("Paper.typ", "= One\n[[x]]")]);
+        let vault = Vault::open(fixture.dir.path()).unwrap();
+        let before = neon_typst::pdf(&vault, &note("Paper.typ")).unwrap();
         fixture.act(cx, |window, cx| window.click("note:Paper.typ", cx));
         assert_eq!(fixture.open_note(cx).unwrap(), "Paper.typ");
         assert_eq!(cx.windows().len(), 1);
@@ -2416,10 +2418,13 @@ mod tests {
             });
             shown
         };
-        let [(html, None)] = &shown(cx)[..] else {
+        let [(pdf, None)] = &shown(cx)[..] else {
             panic!("one window without a problem");
         };
-        assert!(html.contains("New</h"), "{html}");
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert_ne!(pdf, &before, "preview should reflect the saved edit");
+        let after = neon_typst::pdf(&vault, &note("Paper.typ")).unwrap();
+        assert_eq!(pdf, &after);
 
         // A mistake is told, and the last good version stays.
         fs::write(fixture.dir.path().join("Paper.typ"), "#nope").unwrap();
@@ -2428,7 +2433,7 @@ mod tests {
         let [(same, Some(problem))] = &shown(cx)[..] else {
             panic!("one window with a problem");
         };
-        assert_eq!(same, html);
+        assert_eq!(same, pdf);
         assert!(problem.contains("Line 1: unknown variable"), "{problem}");
     }
 
