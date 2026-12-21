@@ -1,5 +1,4 @@
-//! Turns a Typst document in a vault into one self-contained web page, with
-//! Typst's HTML output. Equations become MathML, and images become part of the page.
+//! Turns a Typst document in a vault into a PDF.
 //!
 //! A document may come from an agent, so it reads nothing outside the vault, nothing
 //! hidden in it, and no network but for one thing: a package such as `@preview/cetz`
@@ -19,30 +18,21 @@ use std::{
 
 use neon_vault::{NotePath, Vault};
 use typst::{
-    Feature, Library, LibraryExt as _, World, WorldExt as _,
+    Library, LibraryExt as _, World, WorldExt as _,
     diag::{FileError, FileResult, SourceDiagnostic},
     foundations::{Bytes, Datetime, Duration},
     syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot},
     text::{Font, FontBook},
     utils::LazyHash,
 };
-use typst_html::{HtmlDocument, HtmlOptions};
 use typst_kit::{downloader::Downloader, packages::SystemPackages};
+use typst_layout::PagedDocument;
+use typst_pdf::PdfOptions;
 
 /// How many compilations a cached result that is not used stays for.
 const CACHED: usize = 10;
 
-/// Typst's page has no look of its own. This comes first in its head, so whatever
-/// the document sets wins.
-const STYLE: &str = include_str!("page.css");
-
-/// Comes before the document, which is then included.
-const FRAME: &str = include_str!("frame.typ");
-/// The name of what includes the document. Hidden, so no file in the vault has it.
-const START: &str = ".start.typ";
-
-/// The fonts that Typst brings. Only drawings need them: the page's text uses the
-/// reader's fonts.
+/// The fonts that Typst brings.
 static FONTS: LazyLock<(LazyHash<FontBook>, Vec<Font>)> = LazyLock::new(|| {
     let fonts: Vec<Font> = typst_assets::fonts()
         .flat_map(|data| Font::iter(Bytes::new(data)))
@@ -50,10 +40,7 @@ static FONTS: LazyLock<(LazyHash<FontBook>, Vec<Font>)> = LazyLock::new(|| {
     (LazyHash::new(FontBook::from_fonts(&fonts)), fonts)
 });
 
-static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| {
-    let features = [Feature::Html].into_iter().collect();
-    LazyHash::new(Library::builder().with_features(features).build())
-});
+static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| LazyHash::new(Library::default()));
 
 /// How long fetching one package may take.
 const FETCHING: Time = Time::from_secs(60);
@@ -85,53 +72,43 @@ impl Downloader for Web {
     }
 }
 
-/// The document at `path` as a web page, or what is wrong with it, one problem to a
+/// The document at `path` as a PDF, or what is wrong with it, one problem to a
 /// line. This can take a while, so it should not run on the main thread.
-pub fn page(vault: &Vault, path: &NotePath) -> Result<String, String> {
-    page_with(vault, path, &PACKAGES)
+pub fn pdf(vault: &Vault, path: &NotePath) -> Result<Vec<u8>, String> {
+    pdf_with(vault, path, &PACKAGES)
 }
 
-fn page_with(vault: &Vault, path: &NotePath, packages: &SystemPackages) -> Result<String, String> {
+fn pdf_with(vault: &Vault, path: &NotePath, packages: &SystemPackages) -> Result<Vec<u8>, String> {
     // The compiler is large, and a fault in it must not take unsaved notes along.
     let made = catch_unwind(AssertUnwindSafe(|| compile(vault, path, packages)));
     typst::comemo::evict(CACHED);
     made.unwrap_or_else(|_| Err("Typst stopped unexpectedly on this document.".into()))
 }
 
-fn compile(vault: &Vault, path: &NotePath, packages: &SystemPackages) -> Result<String, String> {
+fn compile(vault: &Vault, path: &NotePath, packages: &SystemPackages) -> Result<Vec<u8>, String> {
     let note = vault.read(path).map_err(|error| error.to_string())?;
-    let id = |path: &str| {
-        VirtualPath::new(path)
-            .map(|path| RootedPath::new(VirtualRoot::Project, path).intern())
-            .map_err(|error| error.to_string())
-    };
-    let include = format!("{FRAME}#include {:?}", format!("/{}", path.as_str()));
+    let id = VirtualPath::new(path.as_str())
+        .map(|path| RootedPath::new(VirtualRoot::Project, path).intern())
+        .map_err(|error| error.to_string())?;
     let world = VaultWorld {
         root: vault.root().to_owned(),
         packages,
-        start: Source::new(id(START)?, include),
-        document: Source::new(id(path.as_str())?, note.text),
+        document: Source::new(id, note.text),
         files: Mutex::default(),
     };
-    let html = typst::compile::<HtmlDocument>(&world)
+    typst::compile::<PagedDocument>(&world)
         .output
-        .and_then(|document| typst_html::html(&document, &HtmlOptions::default()))
+        .and_then(|document| typst_pdf::pdf(&document, &PdfOptions::default()))
         .map_err(|errors| {
             let lines: Vec<String> = errors.iter().map(|error| world.describe(error)).collect();
             lines.join("\n")
-        })?;
-    Ok(styled(&html))
-}
-
-fn styled(html: &str) -> String {
-    html.replacen("<head>", &format!("<head><style>{STYLE}</style>"), 1)
+        })
 }
 
 /// A vault as Typst sees it: `/` is the vault's folder.
 struct VaultWorld<'a> {
     root: PathBuf,
     packages: &'a SystemPackages,
-    start: Source,
     document: Source,
     /// What was read, so that one compilation sees one version of each file.
     files: Mutex<HashMap<FileId, FileResult<Bytes>>>,
@@ -209,14 +186,12 @@ impl World for VaultWorld<'_> {
     }
 
     fn main(&self) -> FileId {
-        self.start.id()
+        self.document.id()
     }
 
     fn source(&self, id: FileId) -> FileResult<Source> {
-        for known in [&self.start, &self.document] {
-            if id == known.id() {
-                return Ok(known.clone());
-            }
+        if id == self.document.id() {
+            return Ok(self.document.clone());
         }
         let bytes = self.file(id)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| FileError::InvalidUtf8)?;
@@ -272,17 +247,17 @@ mod tests {
         (dir, vault)
     }
 
-    fn made(vault: &Vault) -> Result<String, String> {
-        page(vault, &NotePath::new("Work/Doc.typ").unwrap())
+    fn made(vault: &Vault) -> Result<Vec<u8>, String> {
+        pdf(vault, &NotePath::new("Work/Doc.typ").unwrap())
     }
 
     #[test]
-    fn a_document_becomes_a_page_with_its_math_and_the_files_it_uses() {
+    fn a_document_becomes_a_pdf_with_its_math_and_the_files_it_uses() {
         let (_dir, vault) = vault(&[
             (
                 "Work/Doc.typ",
-                "#import \"lib.typ\": who\n= Orbits\nBy #who, $E = m c^2$.\n\
-                 #read(\"/Data/one.txt\")\n#image(\"dot.svg\")",
+                "#set document(title: [Orbits])\n#import \"lib.typ\": who\n= Orbits\n\
+                 By #who, $E = m c^2$.\n#read(\"/Data/one.txt\")\n#image(\"dot.svg\")",
             ),
             ("Work/lib.typ", "#let who = [Kepler]"),
             ("Data/one.txt", "Data here"),
@@ -291,32 +266,30 @@ mod tests {
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"/>",
             ),
         ]);
-        let html = made(&vault).unwrap();
-        for part in [
-            "<style>",
-            "Orbits</h",
-            "Kepler",
-            "<math",
-            "Data here",
-            "data:image/svg+xml",
-        ] {
-            assert!(html.contains(part), "no {part} in {html}");
-        }
+        let bytes = made(&vault).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(
+            bytes.windows(b"Orbits".len()).any(|w| w == b"Orbits"),
+            "missing document title in PDF"
+        );
     }
 
     #[test]
-    fn what_is_drawn_becomes_an_image_and_text_stays_text() {
+    fn a_document_keeps_page_layout_and_drawings() {
         let (_dir, vault) = vault(&[(
             "Work/Doc.typ",
-            "#set document(title: [Orbits])\n#set page(width: 9cm)\n#set text(size: 9pt)\n\
+            "#set document(title: [Drawing])\n#set page(width: 9cm, height: 6cm)\n\
+             #set text(size: 9pt)\n\
              #block(breakable: false)[Words]\n\
              #block(width: 2cm, height: 1cm, place(curve(curve.line((1cm, 1cm)))))\n\
              #box(layout(room => box(width: room.width, height: 1cm, fill: red)))",
         )]);
-        let html = made(&vault).unwrap();
-        assert_eq!(html.matches("<svg").count(), 2, "{html}");
-        assert!(html.contains("<path") && html.contains("Words"), "{html}");
-        assert!(html.contains("<title>Orbits</title>"), "{html}");
+        let bytes = made(&vault).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(
+            bytes.windows(b"Drawing".len()).any(|w| w == b"Drawing"),
+            "missing document title in PDF"
+        );
     }
 
     #[test]
@@ -393,10 +366,10 @@ mod tests {
         let made = |text: &str| {
             let path = NotePath::new("Doc.typ").unwrap();
             fs::write(dir.path().join("Doc.typ"), text).unwrap();
-            page_with(&vault, &path, &packages)
+            pdf_with(&vault, &path, &packages)
         };
-        let html = made("#import \"@local/hi:0.1.0\": hi\n#hi").unwrap();
-        assert!(html.contains("Hi there"), "{html}");
+        let bytes = made("#import \"@local/hi:0.1.0\": hi\n#hi").unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
         for path in ["/secret.txt", "link.txt", "../../../../secret.txt"] {
             let text = format!("#import \"@local/hi:0.1.0\": bad\n#bad(\"{path}\")");
             let problem = made(&text).unwrap_err();

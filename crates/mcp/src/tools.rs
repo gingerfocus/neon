@@ -92,8 +92,7 @@ pub fn definitions() -> Value {
              is uploaded there too; nothing becomes public. The result says whether that worked, and \
              the note is saved either way. Publish finished work rather than drafts. Markdown is the normal choice. \
              Typst is for \
-             papers with equations, figures or citations; it is shown through Typst's HTML output, so \
-             write headings, text, math, tables, figures and images, not page layout. It can use files \
+             papers with equations, figures or citations; it is shown as a PDF. It can use files \
              in the vault by path, and @preview packages with their version. HTML is for pages that need graphics, charts or interaction; a page must be one \
              self-contained document, because it opens without network access: inline styles and \
              scripts, images as data: URLs, no external files. Scripts do not run in the private copy, so put \

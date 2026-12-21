@@ -2416,10 +2416,10 @@ mod tests {
             });
             shown
         };
-        let [(html, None)] = &shown(cx)[..] else {
+        let [(pdf, None)] = &shown(cx)[..] else {
             panic!("one window without a problem");
         };
-        assert!(html.contains("New</h"), "{html}");
+        assert!(pdf.starts_with(b"%PDF-"));
 
         // A mistake is told, and the last good version stays.
         fs::write(fixture.dir.path().join("Paper.typ"), "#nope").unwrap();
@@ -2428,7 +2428,7 @@ mod tests {
         let [(same, Some(problem))] = &shown(cx)[..] else {
             panic!("one window with a problem");
         };
-        assert_eq!(same, html);
+        assert_eq!(same, pdf);
         assert!(problem.contains("Line 1: unknown variable"), "{problem}");
     }
 

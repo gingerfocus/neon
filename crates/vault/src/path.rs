@@ -15,7 +15,7 @@ pub enum Kind {
     Markdown,
     /// A web page.
     Html,
-    /// A Typst document. Text, which Neon shows as a web page too.
+    /// A Typst document. Text, which Neon shows as a PDF too.
     Typst,
     /// A LaTeX document. Text, which Neon shows as a PDF too.
     Latex,
