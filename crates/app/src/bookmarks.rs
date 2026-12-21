@@ -313,13 +313,7 @@ impl Render for Bookmarks {
                     .px_5()
                     .border_b_1()
                     .border_color(border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Bookmarks"),
-                    )
+                    .child(crate::brand::heading(crate::brand::LINKS, "Bookmarks", cx).flex_1())
                     .child(
                         Button::new("bookmarks-open-kamio")
                             .small()

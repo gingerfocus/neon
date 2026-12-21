@@ -27,7 +27,7 @@ use std::{
 };
 
 use gpui_kit::component::{
-    ActiveTheme, IconName, Sizable as _, VirtualListScrollHandle,
+    ActiveTheme, Icon, IconName, Sizable as _, VirtualListScrollHandle,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -41,7 +41,7 @@ use gpui_kit::{
 };
 use neon_vault::{FolderPath, INBOX, InboxItem, Kind, NotePath};
 
-use crate::library::Library;
+use crate::{brand, library::Library};
 
 /// A row of the tree that can be moved, renamed or deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,8 +66,13 @@ pub enum SidebarEvent {
     Publications,
     Bookmarks,
     Skills,
+    Factory,
     Settings,
     Open(NotePath),
+    /// File a Factory card from a note.
+    FileCard(NotePath),
+    /// Attach a note to a Factory card.
+    AttachToCard(NotePath),
     /// Make a note in a folder and open it.
     CreateNote {
         folder: FolderPath,
@@ -1010,13 +1015,13 @@ impl Sidebar {
 }
 
 /// A button below the files that opens a page.
-fn page_button(id: &'static str, label: &'static str, icon: IconName) -> Button {
+fn page_button(id: &'static str, label: &'static str, icon: impl Into<Icon>) -> Button {
     // The label takes the rest of the row, so the buttons start at the left.
     Button::new(id)
         .ghost()
         .small()
         .w_full()
-        .icon(icon)
+        .icon(icon.into())
         .accessibility_label(label)
         .child(div().flex_1().child(label))
 }
@@ -1067,8 +1072,20 @@ impl Render for Sidebar {
                         ),
                     )
                     .child(
-                        page_button("bookmarks", "Bookmarks", IconName::BookOpen)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Bookmarks))),
+                        page_button(
+                            "factory",
+                            "Factory",
+                            brand::product(brand::FACTORY, 14., cx),
+                        )
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Factory))),
+                    )
+                    .child(
+                        page_button(
+                            "bookmarks",
+                            "Bookmarks",
+                            brand::product(brand::LINKS, 14., cx),
+                        )
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Bookmarks))),
                     )
                     .child(
                         page_button("skills", "Skills", IconName::FileText)
@@ -1225,6 +1242,20 @@ fn row_items(
     } else {
         menu = menu.item(rename);
         menu = move_to(menu, sidebar, library, item, window, cx);
+    }
+    if let Item::Note(note) = item {
+        let file = SidebarEvent::FileCard(note.clone());
+        let attach = SidebarEvent::AttachToCard(note.clone());
+        menu = menu
+            .separator()
+            .item(entry(
+                "File Factory card",
+                choose(sidebar, Choice::Emit(file)),
+            ))
+            .item(entry(
+                "Attach to Factory card…",
+                choose(sidebar, Choice::Emit(attach)),
+            ));
     }
     let reveal = entry(
         "Reveal in Finder",

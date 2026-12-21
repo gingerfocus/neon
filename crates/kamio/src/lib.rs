@@ -4,6 +4,7 @@
 //! is not a page: see [`Client::put_private`]. All calls wait for the network, so they
 //! must not run on the main thread.
 
+pub mod factory;
 mod links;
 mod private;
 mod store;
@@ -365,8 +366,20 @@ impl Client {
         timeout: Duration,
         limit: u64,
     ) -> Result<Reply> {
+        let body = body.map(|(kind, text)| (kind, text.as_bytes()));
+        self.authed_bytes(method, path, body, timeout, limit)
+    }
+
+    pub(crate) fn authed_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, &[u8])>,
+        timeout: Duration,
+        limit: u64,
+    ) -> Result<Reply> {
         let session = self.signed_in_session()?;
-        let reply = self.send_raw(method, path, Some(&session), body, timeout, limit)?;
+        let reply = self.send_bytes(method, path, Some(&session), body, timeout, limit)?;
         if reply.is_success() {
             Ok(reply)
         } else {
@@ -383,6 +396,19 @@ impl Client {
         timeout: Duration,
         limit: u64,
     ) -> Result<Reply> {
+        let body = body.map(|(kind, text)| (kind, text.as_bytes()));
+        self.send_bytes(method, path, session, body, timeout, limit)
+    }
+
+    fn send_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        session: Option<&Token>,
+        body: Option<(&str, &[u8])>,
+        timeout: Duration,
+        limit: u64,
+    ) -> Result<Reply> {
         let parsed_method: Method = method.parse().map_err(|_| Error::Invalid("bad method"))?;
         let mut builder = Request::builder().method(parsed_method).uri(self.url(path));
         if let Some(session) = session {
@@ -391,7 +417,7 @@ impl Client {
         let payload = match body {
             Some((content_type, text)) => {
                 builder = builder.header("Content-Type", content_type);
-                text.as_bytes().to_vec()
+                text.to_vec()
             }
             None => Vec::new(),
         };

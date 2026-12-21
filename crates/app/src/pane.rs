@@ -47,6 +47,8 @@ pub enum PaneEvent {
     Preview(NotePath),
     /// The pane closed its note because the file is gone and the user let it go.
     Closed,
+    /// The user followed a `neon://` link.
+    DeepLink(String),
     /// Vim's ctrl-o, ctrl-i and `:q`.
     Back,
     Forward,
@@ -412,7 +414,12 @@ impl Pane {
         let text = self.text(cx);
         let Some((range, target)) = self.library.read(cx).follow(&path, &text, offset) else {
             if let Some(range) = web_address(&text, offset) {
-                cx.open_url(&text[range]);
+                let address = &text[range];
+                if address.starts_with("neon://") {
+                    cx.emit(PaneEvent::DeepLink(address.to_owned()));
+                } else {
+                    cx.open_url(address);
+                }
             }
             return;
         };
@@ -767,9 +774,9 @@ fn web_address(text: &str, offset: usize) -> Option<Range<usize>> {
     let rest = &text[start..];
     let end = rest.find(ends).unwrap_or(rest.len());
     let address = rest[..end].trim_end_matches([')', ']', '.', ',', ';', ':', '!', '?', '*', '_']);
-    let host = address
-        .strip_prefix("https://")
-        .or_else(|| address.strip_prefix("http://"))?;
+    let host = ["https://", "http://", "neon://"]
+        .iter()
+        .find_map(|scheme| address.strip_prefix(scheme))?;
     (!host.is_empty() && offset <= start + address.len()).then(|| start..start + address.len())
 }
 
@@ -952,18 +959,22 @@ impl Pane {
                     .child("No note is open"),
             )
             .child(
-                div().text_size(px(13.)).child(if cfg!(target_os = "macos") {
-                    "Select a note, or press ⌘N to write one."
-                } else {
-                    "Select a note, or press Ctrl+N to write one."
-                }),
+                div()
+                    .text_size(px(13.))
+                    .child(if cfg!(target_os = "macos") {
+                        "Select a note, or press ⌘N to write one."
+                    } else {
+                        "Select a note, or press Ctrl+N to write one."
+                    }),
             )
             .child(
-                div().text_size(px(12.)).child(if cfg!(target_os = "macos") {
-                    "To let an agent use your vault, see Settings (⌘,)."
-                } else {
-                    "To let an agent use your vault, see Settings (Ctrl+,)."
-                }),
+                div()
+                    .text_size(px(12.))
+                    .child(if cfg!(target_os = "macos") {
+                        "To let an agent use your vault, see Settings (⌘,)."
+                    } else {
+                        "To let an agent use your vault, see Settings (Ctrl+,)."
+                    }),
             )
     }
 }

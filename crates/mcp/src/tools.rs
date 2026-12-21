@@ -131,6 +131,7 @@ pub fn definitions() -> Value {
         ),
     ];
     all.extend(crate::kamio::definitions());
+    all.extend(crate::factory::definitions());
     Value::Array(all)
 }
 
@@ -682,6 +683,10 @@ mod tests {
                 "kamio_links_add",
                 "kamio_links_delete",
                 "kamio_publish_page",
+                "kamio_factory_list",
+                "kamio_factory_read",
+                "kamio_factory_create",
+                "kamio_factory_message",
             ]
         );
         for tool in definitions.as_array().unwrap() {

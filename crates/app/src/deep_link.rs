@@ -4,6 +4,7 @@
 //! - `neon://auth/callback?code=<one_time>&state=<opaque>` (or `?error=cancelled&state=<opaque>`)
 //! - `neon://links` or `neon://links?table=<id>`
 //! - `neon://publications`
+//! - `neon://factory` (the board) or `neon://factory/cards/<id>`
 //! - `neon://open?path=<vault-rel-path>` or `neon://open?url=<kamio-blob-url>`
 //! - `neon://settings`
 
@@ -20,6 +21,9 @@ pub enum DeepLink {
         table: Option<String>,
     },
     Publications,
+    Factory {
+        card: Option<String>,
+    },
     OpenPath(String),
     OpenUrl(String),
     Settings,
@@ -72,8 +76,23 @@ pub fn parse(raw: &str) -> Option<DeepLink> {
                 .map(DeepLink::OpenUrl)
         }),
         "settings" => Some(DeepLink::Settings),
+        "factory" => Some(DeepLink::Factory { card: None }),
+        route if route.starts_with("factory/cards/") => {
+            let id = &route["factory/cards/".len()..];
+            card_id(id).then(|| DeepLink::Factory {
+                card: Some(id.to_owned()),
+            })
+        }
         _ => None,
     }
+}
+
+/// Whether this can be a Factory card's id, which goes into a request path.
+fn card_id(id: &str) -> bool {
+    (1..=100).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[cfg(test)]
@@ -118,6 +137,18 @@ mod tests {
             parse("neon://settings?section=kamio"),
             Some(DeepLink::Settings)
         );
+        assert_eq!(
+            parse("neon://factory"),
+            Some(DeepLink::Factory { card: None })
+        );
+        assert_eq!(
+            parse("neon://factory/cards/0b9c-2f"),
+            Some(DeepLink::Factory {
+                card: Some("0b9c-2f".into())
+            })
+        );
+        assert_eq!(parse("neon://factory/cards/..%2Fx"), None);
+        assert_eq!(parse("neon://factory/cards/a/b"), None);
         assert_eq!(parse("https://kamio.ink/links"), None);
         assert_eq!(parse("neon://auth/callback?code=only"), None);
         assert_eq!(parse("neon://open?url=javascript:alert(1)"), None);

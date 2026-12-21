@@ -13,7 +13,7 @@ pub fn is_kamio_only(name: &str) -> bool {
     matches!(
         name,
         "kamio_status" | "kamio_links_list" | "kamio_links_add" | "kamio_links_delete"
-    )
+    ) || crate::factory::is_factory(name)
 }
 
 pub fn definitions() -> Vec<Value> {
@@ -93,7 +93,7 @@ pub fn call_only(client: &Client, name: &str, arguments: &Map<String, Value>) ->
         "kamio_links_list" => links_list(client, arguments),
         "kamio_links_add" => links_add(client, arguments),
         "kamio_links_delete" => links_delete(client, arguments),
-        _ => Err(Failed(format!("Unknown tool: {name}"))),
+        _ => crate::factory::call(client, name, arguments),
     }
 }
 

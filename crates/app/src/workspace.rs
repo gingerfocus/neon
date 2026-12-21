@@ -29,6 +29,7 @@ use notify::RecommendedWatcher;
 use crate::{
     bookmarks::{self, Bookmarks},
     deep_link::{self, DeepLink},
+    factory::{self, Factory},
     kamio_view::{self, KamioView},
     library::{Contents, Library},
     look,
@@ -55,6 +56,10 @@ gpui_kit::actions!(
         OpenSettings,
         SwitchSide,
         ToggleVim,
+        OpenFactory,
+        NewFactoryCard,
+        FileCardFromNote,
+        AttachNoteToCard,
         CheckForUpdates,
         ToggleUpdates,
         Back,
@@ -77,6 +82,7 @@ enum Page {
     Publications,
     Links,
     Kamio,
+    Factory,
     Skills,
     Settings,
 }
@@ -102,6 +108,7 @@ pub struct Workspace {
     pane: Entity<Pane>,
     publications: Entity<Publications>,
     bookmarks: Entity<Bookmarks>,
+    factory: Entity<Factory>,
     kamio_view: Option<Entity<KamioView>>,
     kamio_view_sub: Option<Subscription>,
     pending_connect: Option<(ConnectRequest, Client)>,
@@ -164,6 +171,10 @@ impl Workspace {
             page
         });
         let bookmarks = cx.new(|cx| Bookmarks::new(kamio.clone(), window, cx));
+        let factory = cx.new(|cx| {
+            let vault = library.read(cx).vault().clone();
+            Factory::new(vault, kamio.clone(), window, cx)
+        });
         // Tests must not find the user's agents.
         let home = if cfg!(test) {
             None
@@ -185,6 +196,7 @@ impl Workspace {
         let subscriptions = vec![
             cx.subscribe_in(&settings_page, window, Self::on_settings),
             cx.subscribe_in(&bookmarks, window, Self::on_bookmarks),
+            cx.subscribe_in(&factory, window, Self::on_factory),
             cx.subscribe_in(&skills, window, Self::on_skills),
             cx.observe_window_activation(window, |this, window, cx| {
                 // A skill may have changed in another program.
@@ -211,6 +223,7 @@ impl Workspace {
             pane,
             publications,
             bookmarks,
+            factory,
             kamio_view: None,
             kamio_view_sub: None,
             pending_connect: None,
@@ -345,7 +358,7 @@ impl Workspace {
             Err(error) => notice(format!("Could not read the vault: {error}"), window, cx),
         }
         match self.page {
-            Page::Note | Page::Settings | Page::Links | Page::Kamio => {}
+            Page::Note | Page::Settings | Page::Links | Page::Kamio | Page::Factory => {}
             Page::Preview => self
                 .preview
                 .as_ref()
@@ -392,7 +405,10 @@ impl Workspace {
                 self.skills.update(cx, |page, cx| page.refresh(cx));
                 cx.notify();
             }
+            SidebarEvent::Factory => self.open_factory(window, cx),
             SidebarEvent::Settings => self.open_settings(&OpenSettings, window, cx),
+            SidebarEvent::FileCard(path) => self.file_card(path, window, cx),
+            SidebarEvent::AttachToCard(path) => self.attach_to_card(path.clone(), window, cx),
             SidebarEvent::Open(path) => self.visit(path, window, cx),
             SidebarEvent::CreateNote { folder, name } => match note_named(folder, name) {
                 Some(path) => self.create(&path, window, cx),
@@ -456,6 +472,7 @@ impl Workspace {
     ) {
         match event {
             PaneEvent::Follow(path) => self.visit(path, window, cx),
+            PaneEvent::DeepLink(address) => self.handle_deep_link(address, window, cx),
             PaneEvent::Create(path) => self.create(path, window, cx),
             PaneEvent::Preview(path) => self.open_page(path, window, cx),
             PaneEvent::Closed => {
@@ -532,6 +549,8 @@ impl Workspace {
             .update(cx, |p, cx| p.set_client(client.clone(), cx));
         self.bookmarks
             .update(cx, |b, cx| b.set_client(client.clone(), cx));
+        self.factory
+            .update(cx, |f, cx| f.set_client(client.clone(), window, cx));
         self.settings_page.update(cx, |s, cx| {
             s.update_kamio(client.as_ref(), None, window, cx)
         });
@@ -648,6 +667,83 @@ impl Workspace {
             bookmarks::Action::OpenKamio(path) => self.open_kamio(path, window, cx),
             bookmarks::Action::SignInBrowser => self.start_browser_sign_in(window, cx),
         }
+    }
+
+    fn on_factory(
+        &mut self,
+        _: &Entity<Factory>,
+        event: &factory::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            factory::Action::Close => self.close_page(window, cx),
+            factory::Action::Saved(_) => self.reload(window, cx),
+            factory::Action::SignInBrowser => self.start_browser_sign_in(window, cx),
+            factory::Action::OpenSettings => self.open_settings(&OpenSettings, window, cx),
+            factory::Action::OpenKamio(path) => self.open_kamio(path, window, cx),
+        }
+    }
+
+    fn open_factory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(Page::Factory, None, cx);
+        self.factory.update(cx, |page, cx| page.show(window, cx));
+        cx.notify();
+    }
+
+    /// The note on screen, if a Factory card can be made from it.
+    fn open_note(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<NotePath> {
+        let path = self.current(cx).1;
+        if path.is_none() {
+            notice("Open a note first.".into(), window, cx);
+        }
+        path
+    }
+
+    /// Fills the new card form with a note.
+    fn file_card(&mut self, path: &NotePath, window: &mut Window, cx: &mut Context<Self>) {
+        if path.kind() == Kind::Pdf {
+            return notice(
+                "A card's text cannot come from a PDF. Attach it to a card instead.".into(),
+                window,
+                cx,
+            );
+        }
+        // The card gets the text as it is on screen.
+        if !self.pane.update(cx, |pane, cx| pane.save(cx)) {
+            return notice(
+                "Save or discard this note's edits first.".into(),
+                window,
+                cx,
+            );
+        }
+        let text = match self.library.read(cx).vault().read(path) {
+            Ok(note) => note.text,
+            Err(error) => return notice(format!("Could not read it: {error}"), window, cx),
+        };
+        let text = match neon_vault::front_matter(&text) {
+            Some(front) => text[front.len()..].trim_start().to_owned(),
+            None => text,
+        };
+        let name = path.name();
+        let title = name.strip_suffix(".md").unwrap_or(name).to_owned();
+        self.open_factory(window, cx);
+        self.factory.update(cx, |page, cx| {
+            page.open_new(Some((title, text)), window, cx)
+        });
+    }
+
+    fn attach_to_card(&mut self, path: NotePath, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pane.update(cx, |pane, cx| pane.save(cx)) {
+            return notice(
+                "Save or discard this note's edits first.".into(),
+                window,
+                cx,
+            );
+        }
+        self.open_factory(window, cx);
+        self.factory
+            .update(cx, |page, cx| page.attach_note(path, window, cx));
     }
 
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -799,6 +895,13 @@ impl Workspace {
                 }
             }
             DeepLink::Settings => self.open_settings(&OpenSettings, window, cx),
+            DeepLink::Factory { card } => {
+                self.open_factory(window, cx);
+                self.factory.update(cx, |page, cx| match card {
+                    Some(id) => page.open_card(&id, window, cx),
+                    None => page.show_board(window, cx),
+                });
+            }
         }
     }
 
@@ -836,6 +939,7 @@ impl Workspace {
                             (Page::Skills, _) => "Skills".into(),
                             (Page::Links, _) => "Bookmarks".into(),
                             (Page::Kamio, _) => "Kamio".into(),
+                            (Page::Factory, _) => "Factory".into(),
                             _ => "Publications".into(),
                         };
                         div()
@@ -924,6 +1028,9 @@ impl Workspace {
         {
             view.update(cx, |v, cx| v.set_visible(false, cx));
         }
+        if page != Page::Factory {
+            self.factory.update(cx, |f, _| f.hide());
+        }
         self.page = page;
         let tab = (page, path);
         let index = self.tabs.iter().position(|t| *t == tab).unwrap_or_else(|| {
@@ -959,6 +1066,7 @@ impl Workspace {
                 Page::Settings => SidebarEvent::Settings,
                 Page::Skills => SidebarEvent::Skills,
                 Page::Links => SidebarEvent::Bookmarks,
+                Page::Factory => SidebarEvent::Factory,
                 Page::Kamio => {
                     if let Some(view) = &self.kamio_view {
                         view.update(cx, |v, cx| v.set_visible(true, cx));
@@ -994,6 +1102,9 @@ impl Workspace {
         }
         if let (Page::Preview, Some(path)) = &self.tabs[i] {
             self.hidden_previews.remove(path);
+        }
+        if self.tabs[i].0 == Page::Factory {
+            self.factory.update(cx, |f, _| f.hide());
         }
         if let (Page::Kamio, _) = &self.tabs[i] {
             if let Some(view) = self.kamio_view.take() {
@@ -1164,6 +1275,9 @@ impl Workspace {
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Factory && self.factory.update(cx, |f, cx| f.go_back(window, cx)) {
+            return;
+        }
         if self.page != Page::Note {
             if let Some(path) = self.pane.read(cx).path().cloned() {
                 self.show(&path, window, cx);
@@ -1415,7 +1529,11 @@ impl Workspace {
     /// Moves the keyboard between the files and the text.
     fn switch_side(&mut self, _: &SwitchSide, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar.read(cx).has_keyboard(window) {
-            self.pane.update(cx, |pane, cx| pane.focus(window, cx));
+            if self.page == Page::Factory {
+                self.factory.update(cx, |f, cx| f.focus_board(window, cx));
+            } else {
+                self.pane.update(cx, |pane, cx| pane.focus(window, cx));
+            }
         } else {
             self.sidebar
                 .update(cx, |sidebar, cx| sidebar.take_keyboard(window, cx));
@@ -1509,6 +1627,24 @@ impl Render for Workspace {
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(cx.listener(Self::switch_side))
             .on_action(cx.listener(Self::toggle_vim))
+            .on_action(
+                cx.listener(|this, _: &OpenFactory, window, cx| this.open_factory(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NewFactoryCard, window, cx| {
+                this.open_factory(window, cx);
+                this.factory
+                    .update(cx, |page, cx| page.open_new(None, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &FileCardFromNote, window, cx| {
+                if let Some(path) = this.open_note(window, cx) {
+                    this.file_card(&path, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AttachNoteToCard, window, cx| {
+                if let Some(path) = this.open_note(window, cx) {
+                    this.attach_to_card(path, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::check_for_updates))
             .on_action(cx.listener(Self::toggle_updates))
             .on_action(cx.listener(|this, _: &CloseWindow, w, cx| {
@@ -1548,6 +1684,7 @@ impl Render for Workspace {
                                         self.publications.clone().into_any_element()
                                     }
                                     Page::Links => self.bookmarks.clone().into_any_element(),
+                                    Page::Factory => self.factory.clone().into_any_element(),
                                     Page::Kamio => self.kamio_view.clone().map_or_else(
                                         || div().into_any_element(),
                                         |v| v.into_any_element(),
@@ -1642,8 +1779,8 @@ pub fn run_with_urls(settings: Settings, initial_urls: Vec<String>) -> neon_vaul
     #[cfg(target_os = "linux")]
     let _ipc = crate::instance::listen(url_tx.clone());
     #[cfg(target_os = "linux")]
-    let app = gpui_kit::platform::linux(gpui_kit::WindowingModes::X11)
-        .with_assets(crate::look::Assets);
+    let app =
+        gpui_kit::platform::linux(gpui_kit::WindowingModes::X11).with_assets(crate::look::Assets);
     #[cfg(not(target_os = "linux"))]
     let app = gpui_kit::application().with_assets(crate::look::Assets);
     app.on_open_urls(move |urls| {
@@ -1687,6 +1824,7 @@ pub fn run_with_urls(settings: Settings, initial_urls: Vec<String>) -> neon_vaul
                 KeyBinding::new("alt-cmd-h", HideOthers, None),
                 KeyBinding::new("cmd-m", Minimize, None),
                 KeyBinding::new("cmd-shift-e", SwitchSide, None),
+                KeyBinding::new("cmd-shift-b", OpenFactory, None),
                 KeyBinding::new("ctrl-cmd-left", Back, None),
                 KeyBinding::new("ctrl-cmd-right", Forward, None),
                 KeyBinding::new("cmd-q", Quit, None),
@@ -1698,6 +1836,7 @@ pub fn run_with_urls(settings: Settings, initial_urls: Vec<String>) -> neon_vaul
                 KeyBinding::new("ctrl-shift-o", OpenVault, None),
                 KeyBinding::new("ctrl-,", OpenSettings, None),
                 KeyBinding::new("ctrl-shift-e", SwitchSide, None),
+                KeyBinding::new("ctrl-shift-b", OpenFactory, None),
                 KeyBinding::new("alt-left", Back, None),
                 KeyBinding::new("alt-right", Forward, None),
                 KeyBinding::new("ctrl-q", Quit, None),
@@ -1835,6 +1974,10 @@ fn menus(settings: &Settings) -> Vec<Menu> {
             MenuItem::action("New Note", NewNote),
             MenuItem::action("Open Vault…", OpenVault),
             MenuItem::separator(),
+            MenuItem::action("New Factory Card", NewFactoryCard),
+            MenuItem::action("File Card from Note", FileCardFromNote),
+            MenuItem::action("Attach Note to Card…", AttachNoteToCard),
+            MenuItem::separator(),
             MenuItem::action("Save", Save),
         ]),
         Menu::new("Edit").items([
@@ -1849,6 +1992,7 @@ fn menus(settings: &Settings) -> Vec<Menu> {
         Menu::new("View").items([MenuItem::action("Vim Keys", ToggleVim).checked(settings.vim())]),
         Menu::new("Go").items([
             MenuItem::action("Files or Text", SwitchSide),
+            MenuItem::action("Factory", OpenFactory),
             MenuItem::action("Back", Back),
             MenuItem::action("Forward", Forward),
         ]),
@@ -1957,6 +2101,24 @@ mod tests {
                 .update(cx, |page, _| page.set_home(home.path()));
         });
         (fixture, home)
+    }
+
+    #[gpui_kit::test]
+    fn factory_opens_from_the_sidebar_a_link_and_a_note(cx: &mut TestAppContext) {
+        let fixture = setup(cx, &[("Fix the bug.md", "---\ntags: x\n---\nIt breaks.")]);
+        let page = |cx: &mut TestAppContext| cx.read(|cx| fixture.workspace.read(cx).page);
+        fixture.act(cx, |window, cx| window.click("factory", cx));
+        assert_eq!(page(cx), Page::Factory);
+        fixture.run(cx, |workspace, window, cx| workspace.close_page(window, cx));
+        assert_eq!(page(cx), Page::Note);
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.handle_deep_link("neon://factory/cards/abc", window, cx)
+        });
+        assert_eq!(page(cx), Page::Factory);
+        fixture.run(cx, |workspace, window, cx| {
+            workspace.file_card(&note("Fix the bug.md"), window, cx)
+        });
+        assert_eq!(page(cx), Page::Factory);
     }
 
     #[gpui_kit::test]
