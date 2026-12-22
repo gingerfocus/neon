@@ -29,6 +29,32 @@ code, blue marks functions, cyan marks variables and gold marks numbers
 and named arguments. The editor tests require a contrast ratio of at least
 4.5 to 1 for syntax colors in both themes.
 
+## Where Neon shows Kamio
+
+Kamio's own artwork marks what is Kamio's:
+
+| File | From `sub/kamio-frontend/src` | Used for |
+| --- | --- | --- |
+| [kamio-sunset.svg](kamio-sunset.svg) | `sunset.svg`, the sunset mark | Settings and Factory's sign-in page |
+| [kamio-factory.svg](kamio-factory.svg) | the cubes in `objects.svg` | Factory |
+| [kamio-links.svg](kamio-links.svg) | the sheets in `objects.svg` | Bookmarks |
+
+All three are drawn in orange as line art, whatever their ink. Product headings are set in
+a serif (Georgia). Statuses have fixed colors and always an icon as well, never color
+alone:
+
+| Status | Color | Dark | Light |
+| --- | --- | --- | --- |
+| Queued, research | accent | link orange | link orange |
+| Working, verify | info | `#60a5fa` | `#1d4ed8` |
+| Review, Done, passed, current | ok | `#4ade80` | `#166534` |
+| Held, rank, recheck, override | warn | `#facc15` | `#854d0e` |
+| Blocked, failed, stale | bad | `#f87171` | `#b91c1c` |
+
+Kamio's web app is dark only; Neon keeps both its themes. The values are in
+[brand.rs](../../crates/app/src/brand.rs), and a test requires a contrast ratio of at
+least 4.5 to 1.
+
 ![Markdown in Neon Dark](screenshot.png)
 
 ![Typst in Neon Light](typst.png)

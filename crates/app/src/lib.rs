@@ -1,8 +1,10 @@
 //! Neon's window: an inbox and a file tree on the left, a Markdown editor on the right.
 
 pub mod bookmarks;
+pub mod brand;
 pub mod deep_link;
 mod document;
+pub mod factory;
 #[cfg(target_os = "linux")]
 pub mod instance;
 pub mod kamio_view;

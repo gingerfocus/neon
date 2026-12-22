@@ -102,7 +102,7 @@ fn serves_legacy_and_modern_clients_in_order() {
     assert!(replies[2]["result"].get("ttlMs").is_none());
     assert_eq!(replies[3]["id"], 4);
     assert_eq!(replies[3]["result"]["cacheScope"], "public");
-    assert_eq!(replies[3]["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(replies[3]["result"]["tools"].as_array().unwrap().len(), 15);
 }
 
 #[test]

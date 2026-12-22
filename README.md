@@ -79,6 +79,7 @@ On Linux, shortcuts use `Ctrl` instead of `⌘` (`Ctrl+Shift+O` for Open Vault s
 | ⌘-click or ⌘↩ | Follow a `[[link]]` or web address; a link to no note makes the note |
 | `[[` | Complete a note's name |
 | ⌃⌘← and ⌃⌘→ | Back and forward |
+| ⇧⌘B | Factory |
 | ⌘, | Settings |
 | ⌘S | Save now; notes also save a second after you stop typing |
 
@@ -98,6 +99,34 @@ The text takes Vim keys. Turn them off with View › Vim Keys; Neon remembers it
 - `"+y` and `"+p` use the clipboard; ⌘C and ⌘V work too.
 
 There are no macros, marks, folds or block selection yet.
+
+## Factory
+
+Sign in to Kamio and open **Factory** (⇧⌘B, or Go › Factory) to run your board without a
+browser. Cards sit in five lanes: Loaded, Queued, Working, Review and Done. A card shows
+its progress, patch, verification, attachments, reports with their revisions and
+citations, context pack, timeline and messages. The organization page has members,
+invitations, agent seats, your optional Boat key and the verification lab.
+
+The page follows Kamio's change feed while it is on screen, and Neon asks Kamio for
+nothing about Factory while it is closed.
+
+| Key | What it does |
+|---|---|
+| Arrows or `h` `j` `k` `l` | Move between cards and lanes |
+| ↩ | Open the card |
+| `q`, ⇧Q | Queue (or send back), run next |
+| `b`, `d` | Back to Loaded, mark Done |
+| `n`, `/`, `o` | New card, filter, organization |
+| ⌘⌫ | Remove the card |
+| `y`, `s`, `a`, `m` | On a card: copy its link, save it to the Inbox, attach a note, write a message |
+| `r`, Esc | Read again, back |
+
+The vault and the board connect. **File Factory Card** on a note starts a card from its
+text, **Attach to Factory Card…** adds it to one, and a card or report saves to the
+Inbox. `neon://factory` and `neon://factory/cards/<id>` open from a note or from outside
+Neon. Agents on `neon-mcp` can list and read cards, message them and file new ones, which
+stay in Loaded until you queue them.
 
 ## Appearance and syntax highlighting
 

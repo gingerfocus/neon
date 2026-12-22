@@ -166,9 +166,11 @@ impl SettingsPage {
 
         let mut body = section(
             "Kamio",
-            "Connect to kamio.ink or a self-hosted Kamio server for publishing and Bookmarks.",
+            "Connect to kamio.ink or a self-hosted Kamio server for publishing, Bookmarks and \
+             Factory.",
             cx,
         )
+        .child(div().flex().child(crate::brand::sunset(160., cx)))
         .child(
             div()
                 .flex()
@@ -455,9 +457,6 @@ mod tests {
         assert_eq!(bundled_server(&app), None);
 
         fs::set_permissions(&mcp, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            bundled_server(&app).as_deref(),
-            Some(mcp.to_str().unwrap())
-        );
+        assert_eq!(bundled_server(&app).as_deref(), Some(mcp.to_str().unwrap()));
     }
 }

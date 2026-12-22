@@ -12,17 +12,75 @@ use gpui_kit::{
 
 use crate::settings::Appearance;
 
-gpui_kit::assets::icon_assets!(Extra, [FilePlus, FolderPlus]);
+gpui_kit::assets::icon_assets!(
+    Extra,
+    [
+        ArrowLeft,
+        ArrowUp,
+        BookOpen,
+        Check,
+        Clock,
+        Copy,
+        Database,
+        Download,
+        Eraser,
+        ExternalLink,
+        FileDiff,
+        FilePlus,
+        FileText,
+        Film,
+        Flag,
+        FolderPlus,
+        GitCommitHorizontal,
+        Inbox,
+        Info,
+        KeyRound,
+        Laptop,
+        Link,
+        Link2,
+        ListOrdered,
+        Loader,
+        MessageSquare,
+        Paperclip,
+        Play,
+        Plus,
+        RefreshCw,
+        RotateCcw,
+        Server,
+        ShieldCheck,
+        Trash,
+        TriangleAlert,
+        UserPlus,
+        Users,
+        Wrench,
+        X
+    ]
+);
+
+/// Neon's icon and the Kamio artwork it shows.
+const ART: [(&str, &[u8]); 4] = [
+    ("neon.svg", include_bytes!("../../../etc/branding/icon.svg")),
+    (
+        crate::brand::FACTORY,
+        include_bytes!("../../../etc/branding/kamio-factory.svg"),
+    ),
+    (
+        crate::brand::LINKS,
+        include_bytes!("../../../etc/branding/kamio-links.svg"),
+    ),
+    (
+        crate::brand::SUNSET,
+        include_bytes!("../../../etc/branding/kamio-sunset.svg"),
+    ),
+];
 
 /// The toolkit's icons, and the few that Neon adds to them.
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
-        if path == "neon.svg" {
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../../../etc/branding/icon.svg"
-            ))));
+        if let Some((_, bytes)) = ART.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
         match Extra.load(path)? {
             Some(icon) => Ok(Some(icon)),
@@ -33,9 +91,11 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
         let mut found = gpui_kit::assets::Assets.list(path)?;
         found.extend(Extra.list(path)?);
-        if "neon.svg".starts_with(path) {
-            found.push("neon.svg".into());
-        }
+        found.extend(
+            ART.iter()
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
         Ok(found)
     }
 }
@@ -150,7 +210,9 @@ mod tests {
         for icon in Extra.list("").unwrap() {
             assert!(Assets.load(&icon).unwrap().is_some(), "{icon}");
         }
-        assert!(Assets.load("neon.svg").unwrap().is_some());
+        for (name, _) in ART {
+            assert!(Assets.load(name).unwrap().is_some(), "{name}");
+        }
         assert!(Assets.load("icons/folder.svg").unwrap().is_some());
     }
 
@@ -270,6 +332,14 @@ mod tests {
                 ] {
                     let found = contrast(text, behind);
                     assert!(found >= 4.5, "{what} in {mode:?}: {found}");
+                }
+                // Status words sit on a tint of their own colour, over the page.
+                for tone in crate::brand::Tone::ALL {
+                    for behind in [theme.background, theme.sidebar] {
+                        let badge = behind.blend(tone.soft(cx));
+                        let found = contrast(tone.color(cx), badge);
+                        assert!(found >= 4.5, "{tone:?} in {mode:?}: {found}");
+                    }
                 }
             });
         }

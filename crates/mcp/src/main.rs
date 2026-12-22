@@ -3,6 +3,7 @@
 //! Each line on stdin is one JSON-RPC message; each reply is one line on stdout.
 //! Nothing else is written to stdout.
 
+mod factory;
 mod kamio;
 mod rpc;
 mod tools;

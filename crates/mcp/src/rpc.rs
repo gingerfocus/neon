@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn legacy_tools_list_has_no_modern_fields() {
         let reply = reply(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
-        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(11));
+        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(15));
         assert!(reply["result"].get("ttlMs").is_none());
         assert!(reply["result"].get("resultType").is_none());
     }
