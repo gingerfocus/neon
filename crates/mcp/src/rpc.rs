@@ -1,4 +1,4 @@
-//! The JSON-RPC layer: it reads one line of input and says what to answer.
+//! The JSON-RPC layer: it reads one message and says what to answer.
 //!
 //! Two protocol eras are served. A request that carries the modern `_meta`
 //! protocol version is stateless and must say which version and capabilities it
@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::tools;
 
 /// The stateless protocol version.
-const MODERN: &str = "2026-07-28";
+pub const MODERN: &str = "2026-07-28";
 /// Legacy versions this server speaks, newest first.
 const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -25,8 +25,9 @@ pub type Find<'a> = dyn Fn() -> Result<Vault, String> + 'a;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
-const METHOD_NOT_FOUND: i64 = -32601;
+pub const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const HEADER_MISMATCH: i64 = -32020;
 const UNSUPPORTED_VERSION: i64 = -32022;
 
 pub const INSTRUCTIONS: &str = "Neon keeps the owner's notes as Markdown files that link to each other with [[Note name]]. \
@@ -58,6 +59,39 @@ fn invalid_params(message: impl Into<String>) -> Failure {
 
 fn method_not_found(method: &str) -> Failure {
     Failure::new(METHOD_NOT_FOUND, format!("Method not found: {method}"))
+}
+
+fn unsupported(requested: &str) -> Failure {
+    Failure {
+        code: UNSUPPORTED_VERSION,
+        message: "Unsupported protocol version".into(),
+        data: Some(json!({"supported": [MODERN], "requested": requested})),
+    }
+}
+
+/// Whether any client may name this protocol version.
+pub fn speaks(version: &str) -> bool {
+    version == MODERN || LEGACY.contains(&version)
+}
+
+/// What a message of the stateless protocol gives as its version. `None` is a
+/// message in the legacy style.
+pub fn modern_version(message: &Value) -> Option<&Value> {
+    message.get("params")?.get("_meta")?.get(META_VERSION)
+}
+
+pub fn unsupported_version(id: &Value, requested: &str) -> Value {
+    error_reply(id, unsupported(requested))
+}
+
+pub fn header_mismatch(id: &Value, header: &str) -> Value {
+    let message = format!("Header mismatch: {header} is missing or differs from the body");
+    error_reply(id, Failure::new(HEADER_MISMATCH, message))
+}
+
+pub fn missing_meta(id: &Value) -> Value {
+    let message = "_meta needs protocolVersion and clientCapabilities";
+    error_reply(id, invalid_params(message))
 }
 
 /// The reply to one line of input, or `None` when the line gets no reply.
@@ -140,11 +174,7 @@ fn modern(
         return Err(invalid_params("_meta clientCapabilities must be an object"));
     }
     if requested != MODERN {
-        return Err(Failure {
-            code: UNSUPPORTED_VERSION,
-            message: "Unsupported protocol version".into(),
-            data: Some(json!({"supported": [MODERN], "requested": requested})),
-        });
+        return Err(unsupported(requested));
     }
     let result = match method {
         "server/discover" => json!({

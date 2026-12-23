@@ -446,6 +446,7 @@ pub(crate) fn publish(
         agent: args.text("agent")?.to_owned(),
         sources: args.strings("sources")?,
     };
+    let _turn = crate::kamio::turn(vault, &kamio)?;
     let (path, revision) = vault.publish(&asset)?;
     // Before the upload, since the owner may file the note during it.
     let unresolved = unresolved_in(vault, &path)?;
@@ -483,6 +484,7 @@ pub(crate) fn update(
     let path = resolve(vault, args.text("note")?)?;
     let base = parse_revision(args.text("revision")?)?;
     let body = args.text("body")?;
+    let _turn = crate::kamio::turn(vault, &kamio)?;
     // Finds the private copy of a note that was moved outside Neon.
     let before = Revision::of(document(&path, &vault.read(&path)?.text));
     let revision = vault
