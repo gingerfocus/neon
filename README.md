@@ -258,6 +258,60 @@ path and a button to copy it.
 Any MCP client that starts a local server over stdio works the same way. The
 server uses the vault you chose in Neon, and follows when you open another.
 
+### From another computer
+
+`neon-mcp` can also serve HTTP, so agents on another machine use this vault with no
+copy of it. It is off unless you start it, listens only on this computer, and stops
+when you quit it. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
+carries it to your tailnet with HTTPS.
+
+On the computer with the vault, with its own tailnet name in place of `mac.example.ts.net`:
+
+```sh
+/Applications/Neon.app/Contents/MacOS/neon-mcp --http 8737 --allow-host mac.example.ts.net
+```
+
+Leave that running and, once, in another terminal:
+
+```sh
+/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8737
+```
+
+Serve keeps that setting after a restart; `serve --https=443 off` ends it. The first time,
+it may ask you to turn on HTTPS for the tailnet. Do not use `funnel`, which would put the
+server on the internet.
+
+The first start makes a token in `mcp-token`, beside Neon's settings:
+`~/Library/Application Support/Neon` on a Mac, `~/.config/neon` on Linux. Every request must
+carry it. On the computer with the agents, copy it over SSH and put it in the environment
+the agents start with:
+
+```sh
+(umask 077; mkdir -p ~/.config/neon
+ ssh mac.example.ts.net 'cat "Library/Application Support/Neon/mcp-token"' > ~/.config/neon/remote-token)
+export NEON_MCP_TOKEN="$(cat ~/.config/neon/remote-token)"   # also in your shell's profile
+```
+
+Then add the server to each client. The single quotes keep the token itself out of the
+client's settings:
+
+```sh
+claude mcp add --scope user --transport http neon https://mac.example.ts.net/mcp \
+  --header 'Authorization: Bearer ${NEON_MCP_TOKEN}'
+codex mcp add neon --url https://mac.example.ts.net/mcp --bearer-token-env-var NEON_MCP_TOKEN
+```
+
+In T3 Code, add an MCP server with that URL and an `Authorization` header of
+`Bearer ${NEON_MCP_TOKEN}`. Its agents get the server from T3 Code, so they need no entry of
+their own.
+
+Whoever has the token can do all that the tools can: read every note, write to the inbox, and
+use your Kamio account if you are signed in, which includes making a page public. To replace
+it, delete `mcp-token` and start `neon-mcp` again. A request must also be addressed to this
+computer or to a name given with `--allow-host`, and one from a web page elsewhere is refused.
+
+### Tools
+
 | Tool | What it does |
 |---|---|
 | `search` | Finds notes containing every word |

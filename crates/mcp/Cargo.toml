@@ -8,9 +8,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = "0.23"
+getrandom = "0.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 neon-kamio.workspace = true
 neon-vault.workspace = true
 serde_json.workspace = true
+subtle = "2.6.1"
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "net", "time", "sync"] }
 
 [dev-dependencies]
 tempfile.workspace = true
