@@ -3,6 +3,8 @@
 //! They are kept apart from the public addresses, so that neither is ever taken for
 //! the other.
 
+use std::fs::File;
+
 use serde_json::{Value, json};
 
 use crate::{NotePath, Result, Revision, Vault, published};
@@ -31,6 +33,16 @@ pub struct PrivateRecord {
 }
 
 impl Vault {
+    /// Waits for its turn to save a document and replace its private copy, and holds it
+    /// until the result drops, also against other processes. Without it, an upload that
+    /// ends late would take a newer copy for an older one and delete it.
+    ///
+    /// This is not the write lock, so other work on the vault goes on during an upload.
+    /// Take it before anything that writes.
+    pub fn lock_private(&self) -> Result<File> {
+        self.lock_on("private.lock")
+    }
+
     /// The private copies of a document, oldest first. `text` is its [`crate::document`]: one
     /// that Neon did not see move is known by that.
     pub fn private_copies(&self, page: &NotePath, text: &Revision) -> Result<Vec<PrivateCopy>> {

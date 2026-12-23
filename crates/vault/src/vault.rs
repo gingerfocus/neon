@@ -263,10 +263,15 @@ impl Vault {
 
     /// Takes the vault's write lock. The file is released when the result drops.
     pub(crate) fn lock(&self) -> Result<File> {
+        self.lock_on("lock")
+    }
+
+    /// Takes the lock on the file `name` in `.neon`.
+    pub(crate) fn lock_on(&self, name: &str) -> Result<File> {
         let dir = self.root.join(".neon");
         refuse_symlink(&dir)?;
         fs::create_dir_all(&dir).map_err(io_at(&dir))?;
-        let path = dir.join("lock");
+        let path = dir.join(name);
         refuse_symlink(&path)?;
         let file = OpenOptions::new()
             .create(true)

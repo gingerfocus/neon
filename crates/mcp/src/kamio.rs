@@ -1,7 +1,10 @@
 //! Kamio MCP tools: account status, Links bookmarks, and publishing HTML pages. Also
 //! the private copy that goes with what an agent puts in the inbox.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fs::File,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use neon_kamio::{Client, LinkRow, Table};
 use neon_vault::{Address, NotePath, PrivateCopy, Revision, Vault, document, page};
@@ -311,8 +314,18 @@ pub fn publish_page(vault: &Vault, client: &Client, arguments: &Map<String, Valu
     Ok(vec![lines.join("\n")])
 }
 
+/// Keeps other calls from replacing private copies until the result drops. It is taken
+/// before the document is saved, so the last one saved is also the last one uploaded.
+/// Signed out there is no upload, and nothing to wait for.
+pub fn turn(vault: &Vault, client: &Result<Client, Failed>) -> Result<Option<File>, Failed> {
+    match client {
+        Ok(client) if client.signed_in() => Ok(Some(vault.lock_private()?)),
+        _ => Ok(None),
+    }
+}
+
 /// Puts a document that is in the vault already on Kamio, for its owner only, and says
-/// how that went. `before` is the text an update replaced; a new document has none.
+/// how that went. The caller must hold the [`turn`]. `before` is the text an update replaced; a new document has none.
 ///
 /// This never makes anything public, and never fails the tool call: the document is
 /// saved, so an agent that was told of a failure would only publish it again.
@@ -445,6 +458,15 @@ mod tests {
     };
 
     fn serve(replies: Vec<(&'static str, String)>) -> (String, thread::JoinHandle<Vec<String>>) {
+        serve_with(replies, |_| ())
+    }
+
+    /// Calls `during` when the first request is in and not yet answered.
+    fn serve_with(
+        replies: Vec<(&'static str, String)>,
+        during: impl FnOnce(&TcpListener) + Send + 'static,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        let mut during = Some(during);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let handle = thread::spawn(move || {
@@ -468,6 +490,9 @@ mod tests {
                     }
                     let mut req_body = vec![0; len];
                     std::io::Read::read_exact(&mut reader, &mut req_body).unwrap();
+                    if let Some(during) = during.take() {
+                        during(&listener);
+                    }
                     let resp = format!(
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -649,6 +674,36 @@ mod tests {
         assert!(!said.contains("kamio_older_copy"), "{said}");
         assert_eq!(ids(&vault), ["file:3"]);
         asked(&handle.join().unwrap());
+    }
+
+    #[test]
+    fn an_update_during_a_slow_upload_waits_and_its_copy_is_the_one_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().join("Notes")).unwrap();
+        let (uploading, wait) = std::sync::mpsc::channel();
+        let (server, handle) = serve_with(
+            vec![stored("1"), stored("2"), ("204 No Content", String::new())],
+            move |listener| {
+                uploading.send(()).unwrap();
+                // Long enough for an update that does not wait to get here.
+                thread::sleep(std::time::Duration::from_millis(500));
+                listener.set_nonblocking(true).unwrap();
+                assert!(listener.accept().is_err(), "two uploads at once");
+                listener.set_nonblocking(false).unwrap();
+            },
+        );
+        let (first, second) = (signed_in(&dir, &server), signed_in(&dir, &server));
+        thread::scope(|scope| {
+            scope.spawn(|| inbox(&vault, first, "First."));
+            wait.recv().unwrap();
+            // The document is saved already, so another agent can read and change it.
+            let said = change(&vault, second, "Inbox/Report.md", "Second.");
+            assert!(said.contains("file%3A2"), "{said}");
+        });
+        assert_eq!(ids(&vault), ["file:2"]);
+        let requests = handle.join().unwrap();
+        assert!(requests[1].ends_with("Second.\n"), "{}", requests[1]);
+        assert_eq!(asked(&requests)[2], format!("DELETE {FILES}/file%3A1"));
     }
 
     #[test]
