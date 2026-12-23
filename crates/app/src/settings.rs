@@ -141,6 +141,42 @@ impl Settings {
         self.set("skills", Value::String(folder.to_owned()))
     }
 
+    pub fn skill_destinations(&self) -> Vec<String> {
+        self.values
+            .get("skill_destinations")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn set_skill_destinations(&mut self, hosts: &[String]) -> io::Result<()> {
+        self.set("skill_destinations", serde_json::json!(hosts))
+    }
+
+    pub fn agent_file(&self) -> Option<PathBuf> {
+        self.values
+            .get("agent_file")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    }
+
+    pub fn set_agent_file(&mut self, file: &Path) -> io::Result<()> {
+        self.set(
+            "agent_file",
+            Value::String(
+                file.to_str()
+                    .ok_or(io::ErrorKind::InvalidFilename)?
+                    .to_owned(),
+            ),
+        )
+    }
+
     /// Configured Kamio server origin, if overridden (otherwise default `https://kamio.ink`).
     pub fn kamio_server(&self) -> Option<String> {
         self.values
@@ -262,6 +298,22 @@ mod tests {
         assert!(settings.check_is_due(now + day));
         // A clock that was set back does not stop it.
         assert!(settings.check_is_due(now - day * 2));
+    }
+
+    #[test]
+    fn deployment_sources_and_destinations_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let mut settings = Settings::read(file.clone());
+        assert!(settings.skill_destinations().is_empty());
+        assert!(settings.agent_file().is_none());
+        let hosts = vec!["brickbook".to_owned(), "focus@vps".to_owned()];
+        settings.set_skill_destinations(&hosts).unwrap();
+        let instructions = dir.path().join("AGENT.md");
+        settings.set_agent_file(&instructions).unwrap();
+        let loaded = Settings::read(file);
+        assert_eq!(loaded.skill_destinations(), hosts);
+        assert_eq!(loaded.agent_file(), Some(instructions));
     }
 
     #[test]

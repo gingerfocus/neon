@@ -1,5 +1,4 @@
-//! The page for agents' skills: one folder holds them, and a button per skill links
-//! it to the agents or takes it back.
+//! Manage local skill links and deploy skills and shared instructions over SSH.
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +7,7 @@ use gpui_kit::{
     App, Context, Entity, EventEmitter, FontWeight, PathPromptOptions, Render, SharedString,
     Subscription, Window,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
@@ -22,6 +21,8 @@ pub enum Action {
     Folder(PathBuf),
     /// Show a skill's file.
     Open(PathBuf),
+    Destinations(Vec<String>),
+    AgentFile(PathBuf),
     Close,
 }
 
@@ -41,6 +42,11 @@ pub struct SkillsPage {
     problem: Option<String>,
     /// The name being typed for a new skill.
     naming: Option<(Entity<InputState>, Subscription)>,
+    destinations: Vec<String>,
+    agent_file: Option<PathBuf>,
+    host_field: Option<Entity<InputState>>,
+    deploying: bool,
+    deployed: Option<String>,
 }
 
 impl EventEmitter<Action> for SkillsPage {}
@@ -57,7 +63,163 @@ impl SkillsPage {
             unreadable: None,
             problem: None,
             naming: None,
+            destinations: Vec::new(),
+            agent_file: None,
+            host_field: None,
+            deploying: false,
+            deployed: None,
         }
+    }
+
+    pub fn configure_deployment(&mut self, destinations: Vec<String>, agent_file: Option<PathBuf>) {
+        self.destinations = destinations;
+        self.agent_file = agent_file;
+    }
+
+    fn ask_agent_file(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose AGENT.md".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(files))) = chosen.await
+                && let Some(file) = files.into_iter().next()
+            {
+                this.update(cx, |this, cx| {
+                    this.agent_file = Some(file.clone());
+                    cx.emit(Action::AgentFile(file));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn add_destination(&mut self, cx: &mut Context<Self>) {
+        let Some(field) = &self.host_field else {
+            return;
+        };
+        let host = field.read(cx).value().trim().to_owned();
+        if !crate::deploy::valid_host(&host) {
+            self.problem = Some("Enter an SSH alias or user@host, such as brickbook.".into());
+        } else if !self.destinations.contains(&host) {
+            self.destinations.push(host);
+            self.problem = None;
+            cx.emit(Action::Destinations(self.destinations.clone()));
+        }
+        cx.notify();
+    }
+
+    fn deploy(&mut self, host: Option<String>, instructions: bool, cx: &mut Context<Self>) {
+        if self.deploying {
+            return;
+        }
+        let skills = self.found.clone();
+        let file = self.agent_file.clone();
+        self.deploying = true;
+        self.problem = None;
+        self.deployed = None;
+        let job = cx.background_executor().spawn(async move {
+            let payload = if instructions {
+                file.as_deref()
+                    .ok_or_else(|| std::io::Error::other("Choose AGENT.md first."))
+                    .and_then(crate::deploy::instructions_payload)
+            } else {
+                skills
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("Choose a skills folder first."))
+                    .and_then(crate::deploy::skills_payload)
+            }?;
+            crate::deploy::install(host.as_deref(), payload)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| {
+                this.deploying = false;
+                match result {
+                    Ok(message) => this.deployed = Some(message),
+                    Err(error) => this.problem = Some(format!("Deployment failed: {error}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn deployment(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let busy = self.deploying;
+        let mut view = div().pt_5().flex().flex_col().gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Deploy to machines"))
+            .child("SSH uses your configured aliases and keys. Destinations need Python 3. Deploy Skills copies every skill and its supporting files; deploy again after editing.")
+            .child(line(cx)
+                .child(div().flex_1().child(self.agent_file.as_ref().map(|p| self.short(p)).unwrap_or_else(|| "Choose your shared AGENT.md instructions.".into())))
+                .child(Button::new("choose-agent-file").small().outline().label("Choose AGENT.md…")
+                    .disabled(busy).on_click(cx.listener(|this, _, _, cx| this.ask_agent_file(cx)))))
+            .child(line(cx)
+                .child(div().flex_1().child("This computer"))
+                .child(Button::new("local-agent-file").small().outline().label("Deploy AGENT.md")
+                    .disabled(busy || self.agent_file.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.deploy(None, true, cx)))));
+        for host in &self.destinations {
+            let (skills_host, agent_host, removed) = (host.clone(), host.clone(), host.clone());
+            view = view.child(
+                line(cx)
+                    .child(div().flex_1().child(host.clone()))
+                    .child(
+                        Button::new(format!("deploy-skills:{host}"))
+                            .small()
+                            .outline()
+                            .label("Deploy Skills")
+                            .disabled(busy || self.found.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.deploy(Some(skills_host.clone()), false, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("deploy-agent:{host}"))
+                            .small()
+                            .outline()
+                            .label("Deploy AGENT.md")
+                            .disabled(busy || self.agent_file.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.deploy(Some(agent_host.clone()), true, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("remove-host:{host}"))
+                            .small()
+                            .ghost()
+                            .label("Forget")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.destinations.retain(|host| host != &removed);
+                                cx.emit(Action::Destinations(this.destinations.clone()));
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if let Some(field) = &self.host_field {
+            view = view.child(
+                line(cx)
+                    .child(div().w(px(260.)).child(Input::new(field).small()))
+                    .child(
+                        Button::new("add-ssh-host")
+                            .small()
+                            .outline()
+                            .label("Add Machine")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.add_destination(cx))),
+                    ),
+            );
+        }
+        view.when(busy, |view| view.child("Deploying…"))
+            .when_some(self.deployed.clone(), |view, message| view.child(message))
     }
 
     #[cfg(test)]
@@ -317,7 +479,12 @@ fn line(cx: &App) -> gpui_kit::Div {
 }
 
 impl Render for SkillsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.host_field.is_none() {
+            self.host_field = Some(
+                cx.new(|cx| InputState::new(window, cx).placeholder("SSH alias or user@host")),
+            );
+        }
         let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
         let ready = self.found.is_some();
         let problems = self.problem.iter().chain(&self.unreadable);
@@ -395,6 +562,7 @@ impl Render for SkillsPage {
                         ),
                 )
             })
+            .child(self.deployment(cx))
             .children(self.skills.iter().map(|skill| self.row(skill, cx)))
             .when(ready && self.skills.is_empty(), |page| {
                 page.child(div().py_3().text_color(muted).child("No skills yet."))

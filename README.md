@@ -340,6 +340,40 @@ leave it to you to start. Neon removes only links that lead to your skills, and 
 replaces what is already there. The links are symbolic links, and nothing else records
 them, so you can also make or delete them yourself.
 
+### Deploy to other machines
+
+Under **Skills → Deploy to machines**, add an SSH alias (for example `vps`) or
+`user@hostname`. Neon remembers destinations between launches. SSH uses the config,
+keys and known hosts of the computer running Neon. First connect using `ssh vps`
+in a terminal to set up access; deployments do not prompt for passwords or host keys.
+The source computer needs OpenSSH; destinations need Python 3 and a Unix home folder.
+
+**Deploy Skills** copies every skill from the selected folder, including supporting
+files and executable scripts, then links them for agents installed on the destination.
+Manual-only skills still go only to Claude Code and Codex. Invalid skills, symbolic
+links and special files in a skill stop deployment with an error. Local **Turn On** and
+**Turn Off** continue to use the original skill folders directly.
+
+**Choose AGENT.md…** selects a shared instructions file (an existing `AGENTS.md` works
+too). **Deploy AGENT.md** installs it on this computer or the selected remote machine,
+using each installed agent's global instructions filename:
+
+| Agent | Instructions |
+|---|---|
+| Claude Code | `~/.claude/CLAUDE.md` |
+| Codex | `~/.codex/AGENTS.md` |
+| OpenCode | `~/.config/opencode/AGENTS.md` |
+| Gemini | `~/.gemini/GEMINI.md` |
+| Others | `~/.agents/AGENTS.md` |
+
+Copies live under `~/.local/share/neon/deployed/`, separately for each source folder
+or instructions file. Deploy again after edits to update those copies, including
+removing supporting files that disappeared from a skill. Existing files and links
+from other sources are left intact: a conflict stops deployment before updating any
+copies. Resolve the conflicting path yourself, then retry. **Forget** removes a
+machine from the list; it leaves its deployed files in place. Deleted skills are not
+automatically removed from destinations.
+
 ## Layout
 
 | Crate | What it is |

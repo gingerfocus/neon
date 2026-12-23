@@ -299,7 +299,7 @@ impl Skills {
 }
 
 /// The rule that agents share for names.
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     name.len() <= 64
         && name.split('-').all(|part| {
             !part.is_empty()

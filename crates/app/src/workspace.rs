@@ -181,8 +181,12 @@ impl Workspace {
         } else {
             std::env::home_dir()
         };
-        let skills =
-            cx.new(|cx| SkillsPage::new(settings.skills(), home, library.read(cx).vault().root()));
+        let skills = cx.new(|cx| {
+            let mut page =
+                SkillsPage::new(settings.skills(), home, library.read(cx).vault().root());
+            page.configure_deployment(settings.skill_destinations(), settings.agent_file());
+            page
+        });
         let settings_page = cx.new(|cx| {
             let mut page = SettingsPage::new(
                 settings.appearance(),
@@ -505,6 +509,20 @@ impl Workspace {
             skills::Action::Folder(folder) => {
                 if let Err(error) = self.settings.set_skills(folder) {
                     notice(format!("Could not remember this: {error}"), window, cx);
+                }
+            }
+            skills::Action::Destinations(hosts) => {
+                if let Err(error) = self.settings.set_skill_destinations(hosts) {
+                    notice(
+                        format!("Could not remember destinations: {error}"),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            skills::Action::AgentFile(file) => {
+                if let Err(error) = self.settings.set_agent_file(file) {
+                    notice(format!("Could not remember AGENT.md: {error}"), window, cx);
                 }
             }
             // One outside the vault opens in the user's own editor.

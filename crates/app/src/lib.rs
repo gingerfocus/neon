@@ -3,6 +3,7 @@
 pub mod bookmarks;
 pub mod brand;
 pub mod deep_link;
+pub mod deploy;
 mod document;
 pub mod factory;
 #[cfg(target_os = "linux")]
