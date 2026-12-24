@@ -231,6 +231,17 @@ impl GraphView {
         self.reads += 1;
     }
 
+    /// Shows the text that was asked for as `seq`, unless something else was since.
+    fn take_text(&mut self, seq: u64, result: Result<Text, Error>) {
+        let Some(reading) = self.reading.as_mut().filter(|_| self.reads == seq) else {
+            return;
+        };
+        match result {
+            Ok(text) => (reading.text, reading.problem) = (Some(text), None),
+            Err(error) => reading.problem = Some(error.to_string().into()),
+        }
+    }
+
     /// Stops asking Kamio for anything.
     pub fn stop(&mut self) {
         self.poll = None;
@@ -541,6 +552,8 @@ impl Factory {
     /// Asks for the text of the node being read.
     pub(super) fn read_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = &mut self.graph;
+        // A reply still on its way is for what was read before.
+        view.reads += 1;
         let (Some(client), Some(reading), Some(graph)) =
             (self.client.clone(), &mut view.reading, &view.graph)
         else {
@@ -550,12 +563,16 @@ impl Factory {
         if node.is_some_and(|n| n.kind == Kind::Missing) {
             return;
         }
-        let study = node.and_then(|n| Some((n.study.clone()?, n.head)));
-        if study.is_none() && reading.id.starts_with("study:") {
-            reading.problem = Some("That study has no accepted synthesis.".into());
-            return;
-        }
-        view.reads += 1;
+        let study = match reading.id.strip_prefix("study:") {
+            Some(study) => {
+                let Some(rev) = reading.rev.or(node.map(|n| n.head)) else {
+                    reading.problem = Some("That study has no accepted synthesis.".into());
+                    return;
+                };
+                Some((study.to_owned(), rev))
+            }
+            None => None,
+        };
         let (seq, generation) = (view.reads, self.generation);
         let (id, rev) = (reading.id.clone(), reading.rev);
         let job = cx.background_executor().spawn(async move {
@@ -569,17 +586,10 @@ impl Factory {
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| {
-                if this.generation != generation || this.graph.reads != seq {
-                    return;
+                if this.generation == generation {
+                    this.graph.take_text(seq, result);
+                    cx.notify();
                 }
-                let Some(reading) = &mut this.graph.reading else {
-                    return;
-                };
-                match result {
-                    Ok(text) => (reading.text, reading.problem) = (Some(text), None),
-                    Err(error) => reading.problem = Some(error.to_string().into()),
-                }
-                cx.notify();
             })
             .ok();
         })
@@ -1350,13 +1360,19 @@ impl Factory {
             .border_color(border)
             .child(head);
         if let Some(node) = node {
+            let kind = match &reading.text {
+                Some(Text::Synthesis(found)) if found.rev != node.head => {
+                    format!("synthesis, version {} of {}", found.rev, node.head)
+                }
+                _ => kind_word(node),
+            };
             let mut badges = div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(swatch(shown_as(node)))
-                .child(div().text_xs().text_color(muted).child(kind_word(node)));
+                .child(div().text_xs().text_color(muted).child(kind));
             if node.withdrawn {
                 badges = badges.child(state_badge("withdrawn", cx));
             }
@@ -1464,7 +1480,7 @@ impl Factory {
                 return tools.into_any_element();
             }
         }
-        let web = match node.and_then(|n| n.study.as_ref()) {
+        let web = match reading.id.strip_prefix("study:") {
             Some(study) => format!("/factory?view=studies&study={study}"),
             None => {
                 let rev = reading
@@ -1812,6 +1828,29 @@ mod tests {
         let closer = camera.zoomed(2., (100., 50.));
         assert_eq!(under(closer), under(camera));
         assert_eq!(camera.zoomed(1e6, (0., 0.)).zoom, ZOOM.1);
+    }
+
+    #[gpui_kit::test]
+    fn a_late_text_is_not_shown_for_another_node(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let vault = neon_vault::Vault::open(dir.path()).unwrap();
+        let window = cx.add_window(|window, cx| Factory::new(vault, None, window, cx));
+        window
+            .update(cx, |page, window, cx| {
+                let graph = Graph::new(model::sample());
+                page.take_graph("1".into(), graph, window, cx);
+                let text = || Ok(Text::File(Box::default()));
+                let shown = |page: &Factory| page.graph.reading.as_ref().unwrap().text.is_some();
+                page.read_node("d".into(), None, false, window, cx);
+                let late = page.graph.reads;
+                page.read_node("unresolved:nowhere".into(), None, false, window, cx);
+                page.graph.take_text(late, text());
+                assert!(!shown(page));
+                page.graph.take_text(page.graph.reads, text());
+                assert!(shown(page));
+            })
+            .unwrap();
     }
 
     #[test]

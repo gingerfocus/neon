@@ -585,13 +585,13 @@ impl Scene {
         places.retain(|id, _| graph.nodes.contains_key(id));
         places.extend(layout(&every, &view.edges, &places));
         let (mut ids, mut edges) = view.filter(&filters);
-        if let Some(open) = open.filter(|id| view.nodes.contains_key(id)) {
-            ids.insert(open);
-        }
+        let open = open.filter(|id| view.nodes.contains_key(id));
+        ids.extend(open.clone());
         let near = focus
             .filter(|(id, _)| view.nodes.contains_key(id))
             .map(|(id, depth)| {
                 ids = neighbourhood(&edges, &id, depth);
+                ids.extend(open);
                 edges.retain(|e| ids.contains(&e.src) && ids.contains(&e.dst));
                 layout(&ids, &edges, &Places::new())
             });
@@ -892,6 +892,12 @@ mod tests {
         assert_eq!(ids(&near), ["c", "d"]);
         let far = scene(|ask| ask.focus = Some(("c".into(), 2)));
         assert_eq!(ids(&far), ["c", "d", "unresolved:nowhere"]);
+        // What is being read stays, however near the focus reaches.
+        let reading = scene(|ask| {
+            ask.focus = Some(("c".into(), 1));
+            ask.open = Some("study:s".into());
+        });
+        assert_eq!(ids(&reading), ["c", "d", "study:s"]);
         // The rest keeps its place for when the focus ends.
         assert!(near.places.contains_key("study:s"));
     }

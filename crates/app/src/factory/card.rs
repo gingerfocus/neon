@@ -76,6 +76,15 @@ impl CardView {
     }
 }
 
+/// Nothing from an older server that does not know what was asked for. Any other
+/// failure stays one, so that it is not taken for an empty answer.
+fn if_offered<T: Default>(result: Result<T, Error>) -> Result<T, Error> {
+    match result {
+        Err(Error::NotFound(_)) => Ok(T::default()),
+        other => other,
+    }
+}
+
 struct Loaded {
     detail: CardDetail,
     verification: Verification,
@@ -97,9 +106,8 @@ fn read(
     let detail = client.factory_card(id)?;
     let verification = client.factory_verification(id)?;
     let context = client.factory_context(id).unwrap_or_default();
-    // An older server has neither.
-    let reviews = client.factory_reviews(id).unwrap_or_default();
-    let checkpoints = client.factory_checkpoints(id).unwrap_or_default();
+    let reviews = if_offered(client.factory_reviews(id))?;
+    let checkpoints = if_offered(client.factory_checkpoints(id))?;
     let timeline = match epoch {
         Some(epoch) => Some(client.factory_timeline(id, Some(epoch))?),
         None => None,
@@ -2088,6 +2096,13 @@ mod tests {
              Subject: not this\n---\nFrom {hash} Mon\nSubject: Second line that\n wraps\n\ndiff\n"
         );
         assert_eq!(commits(&patch), ["First", "Second line that wraps"]);
+    }
+
+    #[test]
+    fn only_an_endpoint_that_is_not_there_counts_as_empty() {
+        let missing = Err::<Vec<u8>, _>(Error::NotFound(String::new()));
+        assert!(if_offered(missing).unwrap().is_empty());
+        assert!(if_offered(Err::<Vec<u8>, _>(Error::Offline("timeout".into()))).is_err());
     }
 
     #[test]
