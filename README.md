@@ -104,9 +104,16 @@ There are no macros, marks, folds or block selection yet.
 
 Sign in to Kamio and open **Factory** (⇧⌘B, or Go › Factory) to run your board without a
 browser. Cards sit in five lanes: Loaded, Queued, Working, Review and Done. A card shows
-its progress, patch, verification, attachments, reports with their revisions and
+its progress, patch, pull request, verification, independent reviews (which you can
+settle), checkpoints, attachments, reports with their revisions and
 citations, context pack, timeline and messages. The organization page has members,
 invitations, agent seats, your optional Boat key and the verification lab.
+
+**Graph** (`g`) shows the reports and notes and what they cite. Shapes tell reports, notes,
+accepted syntheses and missing names apart, and each line's head says whether it supports,
+challenges or depends. A dashed line with a dot no longer holds for certain. A synthesis
+stands for the files it sums up until you unfold it. Click a node to read it beside the
+graph, double-click to see only what is near it, drag or scroll to look around.
 
 The page follows Kamio's change feed while it is on screen, and Neon asks Kamio for
 nothing about Factory while it is closed.
@@ -122,10 +129,18 @@ nothing about Factory while it is closed.
 | `y`, `s`, `a`, `m` | On a card: copy its link, save it to the Inbox, attach a note, write a message |
 | `r`, Esc | Read again, back |
 
+| Key on the graph | What it does |
+|---|---|
+| Arrows or `h` `j` `k` `l`, ⇧ | Go to the next node, move the picture |
+| ↩, `f`, `e` | Read it, focus on it, unfold a synthesis |
+| `1` `2` `3` | How many links away the focus reaches |
+| `/`, `+` `-` `0` | Find a name, zoom, fit |
+| `y`, `s`, `g` | Copy its link, save it to the Inbox, back to the board |
+
 The vault and the board connect. **File Factory Card** on a note starts a card from its
 text, **Attach to Factory Card…** adds it to one, and a card or report saves to the
-Inbox. `neon://factory` and `neon://factory/cards/<id>` open from a note or from outside
-Neon. Agents on `neon-mcp` can list and read cards, message them and file new ones, which
+Inbox. `neon://factory`, `neon://factory/cards/<id>` and
+`neon://factory/graph?note=<id>&rev=<n>` open from a note or from outside Neon. Agents on `neon-mcp` can list and read cards, message them and file new ones, which
 stay in Loaded until you queue them.
 
 ## Appearance and syntax highlighting

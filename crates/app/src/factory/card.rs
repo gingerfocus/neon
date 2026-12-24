@@ -21,12 +21,15 @@ use gpui_kit::{
 use neon_kamio::{
     Client, Error,
     factory::{
-        Artifact, CARD_NEEDS, Card, CardDetail, Column, ContextPack, FileDetail, Impact, Settings,
-        Timeline, Verification,
+        Artifact, CARD_NEEDS, Card, CardDetail, CardReviews, Checkpoint, Column, ContextPack,
+        FileDetail, Impact, Pull, Review, Settings, Timeline, Verification,
     },
 };
 
-use super::{Action, Factory, View, ago, board, card_link, detail_note, forms::Picker, input};
+use super::{
+    Action, Factory, Purpose, View, Wanted, ago, board, card_link, detail_note, forms::Picker,
+    input, status::state_badge,
+};
 use crate::brand::{self, Tone};
 
 /// How often a card with a run or a check under way is read again: the change feed
@@ -42,6 +45,8 @@ pub(super) struct CardView {
     pub detail: Option<CardDetail>,
     verification: Verification,
     context: Option<ContextPack>,
+    reviews: CardReviews,
+    checkpoints: Vec<Checkpoint>,
     /// The chosen claim; the newest if `None`.
     epoch: Option<i64>,
     timeline: Option<Timeline>,
@@ -71,10 +76,21 @@ impl CardView {
     }
 }
 
+/// Nothing from an older server that does not know what was asked for. Any other
+/// failure stays one, so that it is not taken for an empty answer.
+fn if_offered<T: Default>(result: Result<T, Error>) -> Result<T, Error> {
+    match result {
+        Err(Error::NotFound(_)) => Ok(T::default()),
+        other => other,
+    }
+}
+
 struct Loaded {
     detail: CardDetail,
     verification: Verification,
     context: Option<ContextPack>,
+    reviews: CardReviews,
+    checkpoints: Vec<Checkpoint>,
     timeline: Option<Timeline>,
     images: Vec<(String, Vec<u8>)>,
     commits: Option<(String, Result<Vec<String>, String>)>,
@@ -90,6 +106,8 @@ fn read(
     let detail = client.factory_card(id)?;
     let verification = client.factory_verification(id)?;
     let context = client.factory_context(id).unwrap_or_default();
+    let reviews = if_offered(client.factory_reviews(id))?;
+    let checkpoints = if_offered(client.factory_checkpoints(id))?;
     let timeline = match epoch {
         Some(epoch) => Some(client.factory_timeline(id, Some(epoch))?),
         None => None,
@@ -112,6 +130,8 @@ fn read(
         detail,
         verification,
         context,
+        reviews,
+        checkpoints,
         timeline,
         images,
         commits,
@@ -236,9 +256,10 @@ impl Factory {
     pub fn open_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.member() {
             // Shown once the board has been read.
-            self.wanted = Some(id.to_owned());
+            self.wanted = Some(Wanted::Card(id.to_owned()));
             return;
         }
+        self.graph.stop();
         self.cursor = Some(id.to_owned());
         self.picker = None;
         self.overriding = None;
@@ -271,6 +292,8 @@ impl Factory {
             detail: None,
             verification: Verification::default(),
             context: None,
+            reviews: CardReviews::default(),
+            checkpoints: Vec::new(),
             epoch: None,
             timeline: None,
             images: HashMap::new(),
@@ -381,6 +404,8 @@ impl Factory {
         view.timeline = loaded.timeline;
         view.verification = loaded.verification;
         view.context = loaded.context;
+        view.reviews = loaded.reviews;
+        view.checkpoints = loaded.checkpoints;
         if loaded.detail.card.patch.is_none() {
             view.commits = None;
         } else if loaded.commits.is_some() {
@@ -425,7 +450,7 @@ impl Factory {
         self.reload_card(window, cx);
     }
 
-    fn open_file(
+    pub(super) fn open_file(
         &mut self,
         id: String,
         rev: Option<i64>,
@@ -653,7 +678,7 @@ impl Factory {
         match key {
             "down" | "j" => step(-STEP),
             "up" | "k" => step(STEP),
-            "left" | "h" => self.show_board(window, cx),
+            "left" | "h" => self.step_out(window, cx),
             "m" => message.update(cx, |input, cx| input.focus(window, cx)),
             "y" => {
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
@@ -683,9 +708,9 @@ impl Factory {
             .small()
             .ghost()
             .icon(IconName::ArrowLeft)
-            .label("Factory")
-            .tooltip("Back to the board (Esc)")
-            .on_click(cx.listener(|this, _, window, cx| this.show_board(window, cx)));
+            .label(if self.from_graph { "Graph" } else { "Factory" })
+            .tooltip("Back (Esc)")
+            .on_click(cx.listener(|this, _, window, cx| this.step_out(window, cx)));
         let Some(detail) = &view.detail else {
             return div()
                 .p_4()
@@ -715,6 +740,15 @@ impl Factory {
             || !verification.overrides.is_empty()
         {
             column = column.child(self.verification(view, card, cx));
+        }
+        if let Some(pull) = &card.pull {
+            column = column.child(Self::pull_request(card, pull, cx));
+        }
+        if !(view.reviews.received.is_empty() && view.reviews.given.is_empty()) {
+            column = column.child(self.reviews(&view.reviews, cx));
+        }
+        if !view.checkpoints.is_empty() {
+            column = column.child(Self::checkpoints(&view.checkpoints, cx));
         }
         column = column.child(self.attachments(detail, cx));
         if !detail.notes.is_empty() {
@@ -802,6 +836,23 @@ impl Factory {
         }
         if let Some(pool) = &card.pool {
             badges = badges.child(brand::badge(Tone::Info, IconName::Server, pool.clone(), cx));
+        }
+        if let Some(standing) = &card.standing {
+            badges = badges.child(state_badge(standing, cx));
+        }
+        if let Some(issue) = &card.issue {
+            let url = issue.url.clone();
+            badges = badges.child(
+                Button::new("card-issue-link")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::CircleDot)
+                    .label(format!("{}#{}", issue.repo, issue.number))
+                    .tooltip("The GitHub issue it was filed from")
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.follow(&url, window, cx)),
+                    ),
+            );
         }
         if let Some(parent) = card.parent.clone() {
             let name = self
@@ -937,7 +988,7 @@ impl Factory {
                 .child("No description.")
                 .into_any_element()
         } else {
-            markdown("card-issue", &detail.body)
+            markdown("card-issue", &detail.body, cx)
         };
         div()
             .flex()
@@ -1121,6 +1172,227 @@ impl Factory {
         list.into_any_element()
     }
 
+    fn pull_request(card: &Card, pull: &Pull, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(state_badge(&pull.stage, cx));
+        let name = match pull.number {
+            Some(number) => format!("{}#{number}", pull.repo),
+            None => pull.repo.clone(),
+        };
+        row = match pull.url.clone() {
+            Some(url) => row.child(
+                Button::new("card-pull")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::GitPullRequest)
+                    .label(name)
+                    .tooltip("Open it on GitHub")
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.follow(&url, window, cx)),
+                    ),
+            ),
+            None => row.child(name),
+        };
+        row = row.child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .child(pull.branch.clone()),
+        );
+        if let Some(by) = &pull.merged_by {
+            row = row.child(format!("Merged by {by}"));
+        }
+        let mut found = section("Pull request", cx).child(row);
+        if let Some(error) = &pull.error {
+            found = found.child(div().text_color(Tone::Bad.color(cx)).child(error.clone()));
+        }
+        // Kamio leaves the talking to GitHub to its command-line tool.
+        if matches!(pull.stage.as_str(), "awaiting_export" | "export_failed") {
+            let command = format!("kamio factory export {}", card.id);
+            let copied = command.clone();
+            found = found.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_family("Menlo").text_xs().child(command))
+                    .child(
+                        Button::new("pull-copy")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .label("Copy")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                            }),
+                    ),
+            );
+        }
+        found.into_any_element()
+    }
+
+    fn reviews(&self, reviews: &CardReviews, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = section("Independent reviews", cx);
+        for (title, all, received) in [
+            ("Of this card's work", &reviews.received, true),
+            ("Given by this card", &reviews.given, false),
+        ] {
+            if all.is_empty() {
+                continue;
+            }
+            list = list.child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+            for review in all {
+                list = list.child(self.review(review, received, cx));
+            }
+        }
+        list.into_any_element()
+    }
+
+    fn review(&self, review: &Review, received: bool, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(state_badge(&review.verdict, cx));
+        for (on, tone, icon, text) in [
+            (
+                !review.independent,
+                Tone::Neutral,
+                IconName::ShieldQuestionMark,
+                "does not count",
+            ),
+            (
+                review.superseded,
+                Tone::Neutral,
+                IconName::RotateCcw,
+                "replaced by a later verdict",
+            ),
+            (
+                review.outdated,
+                Tone::Warn,
+                IconName::TriangleAlert,
+                "about an older revision",
+            ),
+            (
+                review.resolution.is_some(),
+                Tone::Ok,
+                IconName::Check,
+                "settled",
+            ),
+        ] {
+            if on {
+                row = row.child(brand::badge(tone, icon, text, cx));
+            }
+        }
+        // The other card: the reviewer's, or the one reviewed.
+        let other = if received {
+            Some(review.card.clone())
+        } else {
+            review.subject.clone()
+        };
+        if let Some(other) = other {
+            row = row.child(
+                Button::new(format!("review-card:{received}:{}", review.id))
+                    .xsmall()
+                    .ghost()
+                    .label(if received {
+                        "Review card"
+                    } else {
+                        "Reviewed card"
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.open_card(&other, window, cx)),
+                    ),
+            );
+        }
+        if review.created > 0 {
+            row = row.child(div().text_xs().text_color(muted).child(ago(review.created)));
+        }
+        let mut item = div().flex().flex_col().gap_1().child(row);
+        if !review.summary.is_empty() {
+            item = item.child(review.summary.clone());
+        }
+        for finding in &review.findings {
+            item = item.child(div().pl_3().child(format!("• {}", finding.detail)));
+            if let Some(quote) = &finding.quote {
+                item = item.child(div().pl_3().text_color(muted).child(format!("“{quote}”")));
+            }
+        }
+        if let Some(settled) = &review.resolution {
+            item = item.child(
+                div()
+                    .text_color(muted)
+                    .child(format!("{}: {}", settled.by, settled.reason)),
+            );
+        }
+        if received && review.open() {
+            let id = review.id.clone();
+            item = item.child(
+                div().flex().child(
+                    Button::new(format!("review-settle:{id}"))
+                        .xsmall()
+                        .outline()
+                        .label("Settle…")
+                        .tooltip("Close this verdict with a reason")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let purpose = Purpose::Settle { review: id.clone() };
+                            this.ask_reason(purpose, None, window, cx)
+                        })),
+                ),
+            );
+        }
+        item.into_any_element()
+    }
+
+    fn checkpoints(checkpoints: &[Checkpoint], cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let mut list = section("Checkpoints", cx);
+        for point in checkpoints {
+            let mut item = div().flex().flex_col().gap_1().child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(point.milestone.clone()),
+                    )
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "claim {} · {}",
+                        point.epoch,
+                        ago(point.at)
+                    ))),
+            );
+            let failed = point.failed_approaches.join("; ");
+            for (label, value) in [
+                ("Hypothesis", point.hypothesis.as_deref().unwrap_or("")),
+                ("Did not work", failed.as_str()),
+                ("Next", point.next_action.as_deref().unwrap_or("")),
+            ] {
+                if !value.is_empty() {
+                    item = item.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_none().w(px(90.)).text_color(muted).child(label))
+                            .child(div().flex_1().min_w_0().child(value.to_owned())),
+                    );
+                }
+            }
+            list = list.child(item);
+        }
+        list.into_any_element()
+    }
+
     fn attachments(&self, detail: &CardDetail, cx: &mut Context<Self>) -> AnyElement {
         let mut list = section("Attachments", cx);
         for (id, name) in &detail.files {
@@ -1241,27 +1513,30 @@ impl Factory {
                 button.ghost()
             });
         }
-        let title = name.strip_suffix(".md").unwrap_or(&name).to_owned();
-        let body = format!(
-            "{}\n\n---\n\nFrom [{}]({}), revision {} of {name}.\n",
-            neon_vault::front_matter(&found.content)
-                .map_or(found.content.as_str(), |front| &found.content
-                    [front.len()..])
-                .trim(),
-            card.title.replace(['[', ']'], ""),
-            card_link(&card.id),
-            found.rev,
-        );
-        tools = tools.child(div().flex_1()).child(
-            Button::new("file-save")
-                .xsmall()
-                .outline()
-                .icon(IconName::Inbox)
-                .label("Save to Inbox")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.save_to_inbox(title.clone(), body.clone(), cx)
-                })),
-        );
+        let (title, body) = file_note(found, &card.title, &card_link(&card.id));
+        let shown = id.clone();
+        tools = tools
+            .child(div().flex_1())
+            .child(
+                Button::new("file-graph")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Network)
+                    .label("Show in graph")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_graph(Some((shown.clone(), None)), window, cx)
+                    })),
+            )
+            .child(
+                Button::new("file-save")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Inbox)
+                    .label("Save to Inbox")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save_to_inbox(title.clone(), body.clone(), cx)
+                    })),
+            );
         let withdrawn = found.file.withdrawn;
         let act_id = id.clone();
         let label = if withdrawn { "Delete" } else { "Withdraw" };
@@ -1285,8 +1560,15 @@ impl Factory {
             .child(tools)
             .child(markdown(
                 SharedString::from(format!("file-text:{id}:{}", found.rev)),
-                &found.content,
-            ));
+                without_front_matter(&found.content),
+                cx,
+            ))
+            .children(
+                found
+                    .not_shown
+                    .clone()
+                    .map(|why| div().text_color(muted).child(why)),
+            );
         if !found.refs_out.is_empty() {
             view = view.child(div().font_weight(FontWeight::SEMIBOLD).child("Citations"));
             for (at, reference) in found.refs_out.iter().enumerate() {
@@ -1451,6 +1733,9 @@ impl Factory {
                                 move |client| client.factory_settle(&asked, holds),
                                 |this, (), window, cx| {
                                     this.info = Some("Recorded under your name.".into());
+                                    if matches!(this.view, View::Graph) {
+                                        return this.read_text(window, cx);
+                                    }
                                     let open = this.view_card().and_then(|v| {
                                         v.file.as_ref().map(|(f, _)| (f.file.id.clone(), f.rev))
                                     });
@@ -1465,6 +1750,10 @@ impl Factory {
                 );
             }
         }
+        let reason = reference
+            .reason
+            .clone()
+            .map(|why| div().text_color(muted).child(why));
         let quote = (!reference.quote.is_empty()).then(|| {
             div()
                 .text_color(muted)
@@ -1475,6 +1764,7 @@ impl Factory {
             .flex_col()
             .gap_1()
             .child(row)
+            .children(reason)
             .children(quote)
             .into_any_element()
     }
@@ -1759,9 +2049,36 @@ impl Factory {
     }
 }
 
-/// Markdown written by agents and members. Its images are not fetched.
-fn markdown(id: impl Into<gpui_kit::ElementId>, text: &str) -> AnyElement {
+/// A report as a note: its title, and its text with where it came from.
+pub(super) fn file_note(found: &FileDetail, source: &str, link: &str) -> (String, String) {
+    let name = &found.file.name;
+    let title = name.strip_suffix(".md").unwrap_or(name).to_owned();
+    let body = format!(
+        "{}\n\n---\n\nFrom [{}]({link}), revision {} of {name}.\n",
+        without_front_matter(&found.content).trim(),
+        source.replace(['[', ']'], ""),
+        found.rev,
+    );
+    (title, body)
+}
+
+pub(super) fn without_front_matter(text: &str) -> &str {
+    neon_vault::front_matter(text).map_or(text, |front| &text[front.len()..])
+}
+
+/// Markdown written by agents and members. Its images are not fetched, and its links
+/// open only as [`Factory::follow`] allows.
+pub(super) fn markdown(
+    id: impl Into<gpui_kit::ElementId>,
+    text: &str,
+    cx: &mut Context<Factory>,
+) -> AnyElement {
+    let page = cx.entity().downgrade();
     TextView::markdown(id, text.to_owned())
+        .on_link_click(move |url, _, window, cx| {
+            page.update(cx, |page, cx| page.follow(url, window, cx))
+                .ok();
+        })
         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
         .selectable(true)
         .into_any_element()
@@ -1779,6 +2096,13 @@ mod tests {
              Subject: not this\n---\nFrom {hash} Mon\nSubject: Second line that\n wraps\n\ndiff\n"
         );
         assert_eq!(commits(&patch), ["First", "Second line that wraps"]);
+    }
+
+    #[test]
+    fn only_an_endpoint_that_is_not_there_counts_as_empty() {
+        let missing = Err::<Vec<u8>, _>(Error::NotFound(String::new()));
+        assert!(if_offered(missing).unwrap().is_empty());
+        assert!(if_offered(Err::<Vec<u8>, _>(Error::Offline("timeout".into()))).is_err());
     }
 
     #[test]

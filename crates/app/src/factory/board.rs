@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use neon_kamio::factory::{Card, Column};
 
-use super::{Factory, View, ago};
+use super::{Factory, View, ago, status::state_badge};
 use crate::brand::{self, Tone};
 
 /// Done cards are many and old; a lane shows this many of the newest.
@@ -168,6 +168,7 @@ impl Factory {
                 }
             }
             "n" if plain => self.open_new(None, window, cx),
+            "g" if plain => self.open_graph(None, window, cx),
             "o" if plain => self.open_organization(window, cx),
             "/" if plain => self.filter.update(cx, |input, cx| input.focus(window, cx)),
             _ => return false,
@@ -197,19 +198,21 @@ impl Factory {
 
     fn metric(
         id: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         icon: IconName,
         tone: Tone,
         value: String,
         cx: &App,
-    ) -> impl IntoElement + use<> {
+    ) -> AnyElement {
+        let label = label.into();
         brand::badge(tone, icon, value, cx)
             .id(id)
             .test_support()
-            .aria_label(label)
+            .aria_label(label.clone())
             .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
+                gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
             })
+            .into_any_element()
     }
 
     fn metrics(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -244,31 +247,38 @@ impl Factory {
         let Some(snapshot) = &self.snapshot else {
             return row.into_any_element();
         };
-        let (on, value) = match &snapshot.dispatch {
-            Some(d) if d.enabled => (true, format!("{} live", d.leases.len())),
-            Some(_) => (false, "off".into()),
-            None if snapshot.workspace.enabled => (true, "on".into()),
-            None => (false, "off".into()),
-        };
-        row = row.child(Self::metric(
-            "metric-dispatcher",
-            "Boat VM dispatcher",
-            IconName::Server,
-            if on { Tone::Ok } else { Tone::Warn },
-            value,
-            cx,
-        ));
-        if let Some(blobs) = snapshot
-            .dispatch
-            .as_ref()
-            .and_then(|d| d.blobs["blob_count"].as_u64())
-        {
+        if let Some(pool) = &snapshot.pool {
+            let tone = match pool.state.as_str() {
+                "active" if pool.connected => Tone::Ok,
+                "active" => Tone::Bad,
+                _ => Tone::Warn,
+            };
+            let value = match pool.state.as_str() {
+                "active" if pool.connected => format!("{} running", pool.running()),
+                "active" => "not connected".into(),
+                state => state.to_owned(),
+            };
+            let why = pool
+                .idle
+                .as_ref()
+                .filter(|_| pool.running() == 0)
+                .map(|idle| {
+                    if idle.detail.is_empty() {
+                        &idle.reason
+                    } else {
+                        &idle.detail
+                    }
+                });
+            let label = match why {
+                Some(why) => format!("Worker pool: {why}"),
+                None => "Worker pool".into(),
+            };
             row = row.child(Self::metric(
-                "metric-blobs",
-                "Stored blobs",
-                IconName::Database,
-                Tone::Neutral,
-                blobs.to_string(),
+                "metric-pool",
+                label,
+                IconName::Server,
+                tone,
+                value,
                 cx,
             ));
         }
@@ -308,6 +318,7 @@ impl Factory {
             .border_b_1()
             .border_color(border)
             .child(brand::heading(brand::FACTORY, "Factory", cx))
+            .child(self.switch(cx))
             .child(
                 Button::new("organization")
                     .small()
@@ -491,6 +502,20 @@ impl Factory {
         }
         if card.patch.is_some() {
             badges = badges.child(brand::badge(Tone::Ok, IconName::FileDiff, "Patch", cx));
+        }
+        if let Some(standing) = &card.standing {
+            badges = badges.child(state_badge(standing, cx));
+        }
+        if let Some(pull) = &card.pull {
+            badges = badges.child(state_badge(&pull.stage, cx));
+        }
+        if let Some(issue) = &card.issue {
+            badges = badges.child(brand::badge(
+                Tone::Neutral,
+                IconName::CircleDot,
+                format!("#{}", issue.number),
+                cx,
+            ));
         }
         if attached > 0 {
             badges = badges.child(brand::badge(

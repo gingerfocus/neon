@@ -29,7 +29,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "kamio_factory_list",
             "List Factory cards",
-            "Lists the cards on the owner's Kamio Factory board, lane by lane: id, kind, repository, title and why a card is blocked.",
+            "Lists the cards on the owner's Kamio Factory board, lane by lane: id, kind, repository, title, what reviews and its pull request say, and why a card is blocked.",
             json!({
                 "column": {"type": "string", "enum": ["loaded", "queued", "working", "review", "done"], "description": "Optional: only this lane."},
             }),
@@ -39,7 +39,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "kamio_factory_read",
             "Read a Factory card",
-            "Reads one Factory card: its issue, progress, messages, recent timeline, attachments and reports. Pass `report` (a report's id from the card) to read that report instead.",
+            "Reads one Factory card: its issue, progress, reviews, pull request, messages, recent timeline, attachments and reports. Pass `report` (a report's id from the card) to read that report instead.",
             json!({
                 "card": {"type": "string", "description": "The card's id."},
                 "report": {"type": "string", "description": "Optional id of a report or note on the card."},
@@ -118,6 +118,15 @@ fn list(client: &Client, arguments: &Map<String, Value>) -> Outcome {
             if let Some(repo) = &card.repo {
                 line.push_str(&format!(" ({repo})"));
             }
+            for word in [
+                card.standing.as_deref(),
+                card.pull.as_ref().map(|p| p.stage.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                line.push_str(&format!(" — {}", word.replace('_', " ")));
+            }
             if let Some(blocked) = &card.blocked {
                 line.push_str(&format!(" — blocked: {blocked}"));
             }
@@ -152,6 +161,19 @@ fn read(client: &Client, arguments: &Map<String, Value>) -> Outcome {
     ];
     if let Some(repo) = &card.repo {
         lines.push(format!("repo: {repo}"));
+    }
+    if let Some(standing) = &card.standing {
+        lines.push(format!("reviews: {}", standing.replace('_', " ")));
+    }
+    if let Some(issue) = &card.issue {
+        lines.push(format!("github issue: {}", issue.url));
+    }
+    if let Some(pull) = &card.pull {
+        let at = pull.url.as_ref().unwrap_or(&pull.branch);
+        lines.push(format!(
+            "pull request: {} ({at})",
+            pull.stage.replace('_', " ")
+        ));
     }
     if let Some(summary) = &card.summary {
         lines.push(format!("progress: {summary}"));
