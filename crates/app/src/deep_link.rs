@@ -5,6 +5,7 @@
 //! - `neon://links` or `neon://links?table=<id>`
 //! - `neon://publications`
 //! - `neon://factory` (the board) or `neon://factory/cards/<id>`
+//! - `neon://factory/graph` or `neon://factory/graph?note=<id>&rev=<n>`
 //! - `neon://open?path=<vault-rel-path>` or `neon://open?url=<kamio-blob-url>`
 //! - `neon://settings`
 
@@ -23,6 +24,10 @@ pub enum DeepLink {
     Publications,
     Factory {
         card: Option<String>,
+    },
+    FactoryGraph {
+        /// A file or synthesis, and the revision to read.
+        note: Option<(String, Option<i64>)>,
     },
     OpenPath(String),
     OpenUrl(String),
@@ -77,6 +82,17 @@ pub fn parse(raw: &str) -> Option<DeepLink> {
         }),
         "settings" => Some(DeepLink::Settings),
         "factory" => Some(DeepLink::Factory { card: None }),
+        "factory/graph" => {
+            let note = match param("note") {
+                Some(id) if node_id(&id) => {
+                    let rev = param("rev").and_then(|r| r.parse().ok()).filter(|r| *r > 0);
+                    Some((id, rev))
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            Some(DeepLink::FactoryGraph { note })
+        }
         route if route.starts_with("factory/cards/") => {
             let id = &route["factory/cards/".len()..];
             card_id(id).then(|| DeepLink::Factory {
@@ -93,6 +109,11 @@ fn card_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether this can be the id of something in the graph: a file, or `study:` and a study.
+fn node_id(id: &str) -> bool {
+    card_id(id.strip_prefix("study:").unwrap_or(id))
 }
 
 #[cfg(test)]
@@ -149,6 +170,20 @@ mod tests {
         );
         assert_eq!(parse("neon://factory/cards/..%2Fx"), None);
         assert_eq!(parse("neon://factory/cards/a/b"), None);
+        let graph = |note: Option<(&str, _)>| {
+            let note = note.map(|(id, rev)| (id.to_owned(), rev));
+            Some(DeepLink::FactoryGraph { note })
+        };
+        assert_eq!(parse("neon://factory/graph"), graph(None));
+        assert_eq!(
+            parse("neon://factory/graph?note=0b9c-2f&rev=3"),
+            graph(Some(("0b9c-2f", Some(3))))
+        );
+        assert_eq!(
+            parse("neon://factory/graph?note=study:s1&rev=-1"),
+            graph(Some(("study:s1", None)))
+        );
+        assert_eq!(parse("neon://factory/graph?note=..%2Fx"), None);
         assert_eq!(parse("https://kamio.ink/links"), None);
         assert_eq!(parse("neon://auth/callback?code=only"), None);
         assert_eq!(parse("neon://open?url=javascript:alert(1)"), None);

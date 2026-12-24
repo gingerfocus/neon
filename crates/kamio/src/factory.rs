@@ -87,6 +87,36 @@ pub struct Card {
     pub delivered: i64,
     pub updated: i64,
     pub pool: Option<String>,
+    pub study: Option<String>,
+    /// What independent reviews say about the work now in Review.
+    pub standing: Option<String>,
+    /// The GitHub issue it was filed from.
+    pub issue: Option<Issue>,
+    /// The pull request that carries its patches.
+    pub pull: Option<Pull>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Issue {
+    pub repo: String,
+    pub number: i64,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Pull {
+    pub repo: String,
+    pub branch: String,
+    /// Where it stands, in one word.
+    pub stage: String,
+    /// Absent until GitHub has opened it.
+    pub number: Option<i64>,
+    pub url: Option<String>,
+    /// Why the newest patch is not on GitHub.
+    pub error: Option<String>,
+    pub merged_by: Option<String>,
 }
 
 impl Card {
@@ -227,6 +257,7 @@ pub struct CardFile {
     pub head: i64,
     pub size: i64,
     pub withdrawn: bool,
+    pub card: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -269,6 +300,9 @@ pub struct Reference {
     /// Only on the recheck list.
     #[serde(skip_serializing)]
     pub src_name: String,
+    /// What asked for a recheck, for a reader.
+    #[serde(skip_serializing)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -278,6 +312,8 @@ pub struct FileDetail {
     pub rev: i64,
     /// The Markdown of this revision.
     pub content: String,
+    /// Why `content` is empty although the file is not.
+    pub not_shown: Option<String>,
     pub revisions: Vec<Revision>,
     pub refs_out: Vec<Reference>,
     pub refs_in: Vec<Reference>,
@@ -372,13 +408,215 @@ pub struct Lab {
     pub version: String,
 }
 
-/// The built-in dispatcher, which only an admin may ask about.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+/// The organization's worker pool, which starts agents by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-pub struct Dispatch {
-    pub enabled: bool,
-    pub leases: Vec<Value>,
-    pub blobs: Value,
+pub struct Pool {
+    /// `active`, `paused`, `draining` or `stopped`.
+    pub state: String,
+    /// Whether its coordinator reports.
+    pub connected: bool,
+    /// Why no worker is being started.
+    pub idle: Option<Idle>,
+    pub workers: Vec<Worker>,
+}
+
+impl Pool {
+    pub fn running(&self) -> usize {
+        self.workers.iter().filter(|w| w.ended.is_none()).count()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Idle {
+    pub reason: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Worker {
+    pub id: String,
+    pub ended: Option<i64>,
+}
+
+/// The organization's reports and notes, and the links between them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Corpus {
+    /// Changes when anything in it does.
+    pub version: String,
+    pub nodes: Vec<CorpusNode>,
+    pub edges: Vec<CorpusEdge>,
+    pub unresolved: Vec<UnresolvedLink>,
+    /// Accepted syntheses. Each stands for the files it covers.
+    pub syntheses: Vec<CorpusSynthesis>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CorpusNode {
+    pub id: String,
+    pub name: String,
+    /// `report` or `note`.
+    pub kind: String,
+    pub head: i64,
+    pub card: Option<String>,
+    pub withdrawn: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CorpusEdge {
+    pub src: String,
+    pub dst: String,
+    /// `supports`, `attacks` or `depends`.
+    pub rel: String,
+    pub status: String,
+}
+
+/// A name in a file that no file, or more than one, goes by.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct UnresolvedLink {
+    pub src: String,
+    pub target: String,
+    /// `missing` or `ambiguous`.
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CorpusSynthesis {
+    pub study: String,
+    pub name: String,
+    pub rev: i64,
+    pub stale: bool,
+    pub files: Vec<CoveredFile>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CoveredFile {
+    pub file: String,
+    pub rel: String,
+    pub status: String,
+}
+
+/// One revision of what a study concludes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Synthesis {
+    pub rev: i64,
+    /// Markdown.
+    pub body: String,
+    pub conclusions: Vec<Conclusion>,
+    /// Files it sums up that no conclusion names.
+    pub covers: Vec<Evidence>,
+    pub decision: Option<Decision>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Conclusion {
+    pub text: String,
+    /// The worst status among its evidence.
+    pub status: String,
+    pub evidence: Vec<Evidence>,
+    /// What speaks against it.
+    pub challenges: Vec<Evidence>,
+}
+
+/// An exact revision of a file, with what has become of it since.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Evidence {
+    pub file: String,
+    pub rev: i64,
+    pub name: String,
+    pub head: i64,
+    pub withdrawn: bool,
+    pub standing: String,
+    /// The newest revision says something else.
+    pub changed: bool,
+}
+
+/// What a member decided about a synthesis.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Decision {
+    pub accepted: bool,
+    pub reason: Option<String>,
+    pub by: String,
+    pub at: i64,
+}
+
+/// Independent reviews of a card's work, and those the card itself gave.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CardReviews {
+    pub received: Vec<Review>,
+    pub given: Vec<Review>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Review {
+    pub id: String,
+    /// The reviewer's card.
+    pub card: String,
+    pub rev: i64,
+    /// The card whose work it is about.
+    pub subject: Option<String>,
+    pub verdict: String,
+    pub summary: String,
+    pub findings: Vec<Finding>,
+    /// How sure Kamio is that the reviewer is not an author.
+    pub confidence: String,
+    /// Whether it counts under the organization's policy.
+    pub independent: bool,
+    pub superseded: bool,
+    /// The work has moved past the reviewed revision.
+    pub outdated: bool,
+    pub resolution: Option<Resolution>,
+    pub created: i64,
+}
+
+impl Review {
+    /// Whether it says something that a member may still settle.
+    pub fn open(&self) -> bool {
+        self.verdict != "verified"
+            && self.independent
+            && !self.superseded
+            && self.resolution.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Finding {
+    pub detail: String,
+    pub quote: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Resolution {
+    pub by: String,
+    pub reason: String,
+}
+
+/// Where a claim got to, for whoever holds the card next.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Checkpoint {
+    pub epoch: i64,
+    pub at: i64,
+    pub milestone: String,
+    pub hypothesis: Option<String>,
+    pub failed_approaches: Vec<String>,
+    pub next_action: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -591,8 +829,34 @@ impl Client {
         self.factory_act("DELETE", &format!("{API}/lab"))
     }
 
-    pub fn factory_dispatch(&self) -> Result<Dispatch> {
-        self.factory_read(&format!("{API}/dispatch"))
+    /// `None` if the organization has not set one up.
+    pub fn factory_pool(&self) -> Result<Option<Pool>> {
+        self.factory_read(&format!("{API}/pool"))
+    }
+
+    pub fn factory_graph(&self) -> Result<Corpus> {
+        self.factory_read(&format!("{API}/graph"))
+    }
+
+    pub fn factory_synthesis(&self, study: &str, rev: i64) -> Result<Synthesis> {
+        let study = encode_query(study);
+        self.factory_read(&format!("{API}/studies/{study}/syntheses?rev={rev}"))
+    }
+
+    pub fn factory_reviews(&self, card: &str) -> Result<CardReviews> {
+        self.factory_read(&format!("{}/reviews", card_path(card)))
+    }
+
+    /// Closes a review's verdict. The reason is recorded under this member's name.
+    pub fn factory_resolve(&self, review: &str, reason: &str) -> Result<()> {
+        let path = format!("{API}/reviews/{}/resolve", encode_query(review));
+        self.factory_write::<Value>("POST", &path, &json!({ "reason": reason }))
+            .map(drop)
+    }
+
+    /// Newest first.
+    pub fn factory_checkpoints(&self, card: &str) -> Result<Vec<Checkpoint>> {
+        self.factory_read(&format!("{}/checkpoints", card_path(card)))
     }
 
     /// Board changes after `after`, or only the cursor to start from if `None`.

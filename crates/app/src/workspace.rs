@@ -913,6 +913,11 @@ impl Workspace {
                 }
             }
             DeepLink::Settings => self.open_settings(&OpenSettings, window, cx),
+            DeepLink::FactoryGraph { note } => {
+                self.open_factory(window, cx);
+                self.factory
+                    .update(cx, |page, cx| page.open_graph(note, window, cx));
+            }
             DeepLink::Factory { card } => {
                 self.open_factory(window, cx);
                 self.factory.update(cx, |page, cx| match card {

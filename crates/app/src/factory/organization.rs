@@ -1,8 +1,7 @@
 //! The organization, agent seats, Boat credentials, the lab, and citations to check.
 
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Entity, SharedString, Subscription,
-    TestSupportExt as _, Window,
+    AnyElement, App, ClipboardItem, Context, Entity, Subscription, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
@@ -680,7 +679,16 @@ impl Factory {
             column = column.child(div().child("Nothing needs checking."));
         }
         for (at, reference) in rechecks.iter().enumerate() {
-            let title: SharedString = reference.src_name.clone().into();
+            let (src, rev) = (reference.src.clone(), reference.src_rev);
+            let title = Button::new(format!("recheck:{at}"))
+                .small()
+                .ghost()
+                .icon(IconName::Network)
+                .label(reference.src_name.clone())
+                .tooltip("Read it in the graph")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_graph(Some((src.clone(), Some(rev))), window, cx)
+                }));
             column = column.child(
                 div()
                     .flex()
@@ -690,7 +698,7 @@ impl Factory {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(cx.theme().border)
-                    .child(div().child(title))
+                    .child(div().flex().child(title))
                     .child(self.reference(at, reference, &reference.dst, None, cx)),
             );
         }

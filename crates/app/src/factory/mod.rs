@@ -7,7 +7,9 @@ mod board;
 mod card;
 mod feed;
 mod forms;
+mod graph;
 mod organization;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -27,13 +29,14 @@ use gpui_kit::{
 };
 use neon_kamio::{
     Client, Error,
-    factory::{Card, CardDetail, Column, Dispatch, Reference, Workspace},
+    factory::{Card, CardDetail, Column, Pool, Reference, Workspace},
 };
 use neon_vault::{NotePath, Vault};
 
 use crate::brand::{self, Tone};
 use card::CardView;
 use forms::{NewForm, Picker};
+use graph::GraphView;
 use organization::OrganizationView;
 
 pub enum Action {
@@ -53,6 +56,15 @@ enum View {
     New(Box<NewForm>),
     Organization(Box<OrganizationView>),
     Rechecks,
+    /// The reports and notes, which [`Factory::graph`] holds.
+    Graph,
+}
+
+/// What to show once signed in and loaded.
+enum Wanted {
+    Card(String),
+    /// A file in the graph, and its revision.
+    Graph(Option<(String, Option<i64>)>),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,10 +78,18 @@ enum Status {
     Failed,
 }
 
-/// A move to Done that needs a reason, being asked for.
-struct Override {
-    card: String,
-    title: String,
+/// What a reason is being asked for.
+#[derive(Clone)]
+enum Purpose {
+    /// Moving this card to Done although something speaks against it.
+    Done { card: String, title: String },
+    /// Settling this review.
+    Settle { review: String },
+}
+
+/// A step that Kamio takes only with a reason.
+struct Asking {
+    purpose: Purpose,
     reason: Entity<InputState>,
     _sub: Subscription,
 }
@@ -78,23 +98,23 @@ struct Override {
 struct Snapshot {
     workspace: Workspace,
     cards: Vec<Card>,
-    dispatch: Option<Dispatch>,
+    pool: Option<Pool>,
     rechecks: Vec<Reference>,
 }
 
 fn snapshot(client: &Client) -> Result<Snapshot, Error> {
     let workspace = client.factory_workspace()?;
-    let (mut cards, mut dispatch, mut rechecks) = (Vec::new(), None, Vec::new());
+    let (mut cards, mut pool, mut rechecks) = (Vec::new(), None, Vec::new());
     if workspace.organization.is_some() {
         cards = client.factory_cards()?;
-        // Only an admin may ask; others are told whether it runs.
-        dispatch = client.factory_dispatch().ok();
+        // An older server has none.
+        pool = client.factory_pool().unwrap_or_default();
         rechecks = client.factory_rechecks().unwrap_or_default();
     }
     Ok(Snapshot {
         workspace,
         cards,
-        dispatch,
+        pool,
         rechecks,
     })
 }
@@ -113,11 +133,13 @@ pub struct Factory {
     loading: bool,
     /// Something changed while loading.
     stale: bool,
-    /// A card to show once signed in and loaded.
-    wanted: Option<String>,
+    wanted: Option<Wanted>,
     /// The card the keyboard is on.
     cursor: Option<String>,
     view: View,
+    graph: GraphView,
+    /// The open card was reached from the graph, so stepping out of it returns there.
+    from_graph: bool,
     filter: Entity<InputState>,
     focus: FocusHandle,
     lanes: [ScrollHandle; 5],
@@ -126,7 +148,7 @@ pub struct Factory {
     info: Option<SharedString>,
     /// Why the board may be behind: the feed cannot reach Kamio.
     offline: Option<SharedString>,
-    overriding: Option<Override>,
+    overriding: Option<Asking>,
     /// A note waiting for the card it is to be attached to.
     attaching: Option<NotePath>,
     /// Choosing a note to attach to a card.
@@ -159,6 +181,16 @@ impl Factory {
                 _ => {}
             },
         );
+        let graph = GraphView::new(window, cx);
+        let found = cx.subscribe_in(
+            &graph.find,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.find_first(window, cx),
+                _ => {}
+            },
+        );
         Self {
             vault,
             client,
@@ -173,6 +205,8 @@ impl Factory {
             wanted: None,
             cursor: None,
             view: View::Board,
+            graph,
+            from_graph: false,
             filter,
             focus: cx.focus_handle(),
             lanes: Default::default(),
@@ -183,7 +217,7 @@ impl Factory {
             overriding: None,
             attaching: None,
             picker: None,
-            _subs: vec![sub],
+            _subs: vec![sub, found],
         }
     }
 
@@ -202,6 +236,8 @@ impl Factory {
         (self.problem, self.info, self.offline) = (None, None, None);
         self.cursor = None;
         self.view = View::Board;
+        self.graph.clear();
+        self.from_graph = false;
         self.overriding = None;
         self.picker = None;
         if self.visible {
@@ -222,6 +258,7 @@ impl Factory {
     pub fn hide(&mut self) {
         self.visible = false;
         self.feed = None;
+        self.graph.stop();
         if let View::Card(card) = &mut self.view {
             card.stop();
         }
@@ -234,6 +271,7 @@ impl Factory {
         self.start_feed(window, cx);
         self.load(window, cx);
         self.reload_card(window, cx);
+        self.load_graph(window, cx);
         cx.notify();
     }
 
@@ -257,6 +295,7 @@ impl Factory {
                     _ => None,
                 };
                 self.load(window, cx);
+                self.load_graph(window, cx);
                 if open.is_some_and(|open| reset || cards.contains(&open)) {
                     self.reload_card(window, cx);
                 }
@@ -266,6 +305,7 @@ impl Factory {
                 if self.offline.take().is_some() {
                     self.load(window, cx);
                     self.reload_card(window, cx);
+                    self.load_graph(window, cx);
                 }
             }
             // The next refresh starts it again.
@@ -333,8 +373,10 @@ impl Factory {
                 if member {
                     // The feed stops when Kamio refuses it, as before joining.
                     self.start_feed(window, cx);
-                    if let Some(id) = self.wanted.take() {
-                        self.open_card(&id, window, cx);
+                    match self.wanted.take() {
+                        Some(Wanted::Card(id)) => self.open_card(&id, window, cx),
+                        Some(Wanted::Graph(node)) => self.open_graph(node, window, cx),
+                        None => {}
                     }
                 }
             }
@@ -419,6 +461,7 @@ impl Factory {
                 }
                 this.load(window, cx);
                 this.reload_card(window, cx);
+                this.load_graph(window, cx);
                 cx.notify();
             })
             .ok();
@@ -476,7 +519,8 @@ impl Factory {
                 let gated =
                     matches!(error, Error::Conflict(why) if why.contains("override reason"));
                 if gated && to == Column::Done {
-                    this.ask_override(id, title, error.to_string(), window, cx);
+                    let purpose = Purpose::Done { card: id, title };
+                    this.ask_reason(purpose, Some(error.to_string()), window, cx);
                 }
                 gated
             },
@@ -485,11 +529,11 @@ impl Factory {
         );
     }
 
-    fn ask_override(
+    /// Asks for a reason above the page. `why` says what is in the way.
+    fn ask_reason(
         &mut self,
-        card: String,
-        title: String,
-        why: String,
+        purpose: Purpose,
+        why: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -500,22 +544,21 @@ impl Factory {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.send_override(window, cx);
+                    this.send_reason(window, cx);
                 }
             },
         );
         reason.update(cx, |input, cx| input.focus(window, cx));
-        self.problem = Some(why.into());
-        self.overriding = Some(Override {
-            card,
-            title,
+        self.problem = why.map(Into::into);
+        self.overriding = Some(Asking {
+            purpose,
             reason,
             _sub: sub,
         });
         cx.notify();
     }
 
-    fn send_override(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_reason(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = &self.overriding else {
             return;
         };
@@ -523,12 +566,23 @@ impl Factory {
         if reason.is_empty() {
             return;
         }
-        let (card, title) = (pending.card.clone(), pending.title.clone());
+        let (purpose, info) = match pending.purpose.clone() {
+            Purpose::Done { card, title } => {
+                let info = format!("“{title}” is Done; your override is recorded.");
+                (Purpose::Done { card, title }, info)
+            }
+            settle => (settle, "Settled; your reason is recorded.".to_owned()),
+        };
         self.act(
-            move |client| client.factory_move(&card, Column::Done, Some(&reason)),
-            move |this, _, window, cx| {
+            move |client| match purpose {
+                Purpose::Done { card, .. } => client
+                    .factory_move(&card, Column::Done, Some(&reason))
+                    .map(drop),
+                Purpose::Settle { review } => client.factory_resolve(&review, &reason),
+            },
+            move |this, (), window, cx| {
                 this.overriding = None;
-                this.info = Some(format!("“{title}” is Done; your override is recorded.").into());
+                this.info = Some(info.into());
                 this.focus_board(window, cx);
             },
             window,
@@ -627,11 +681,22 @@ impl Factory {
         if self.member() {
             self.view = View::Board;
         }
+        self.graph.stop();
+        self.from_graph = false;
         self.picker = None;
         self.overriding = None;
         self.keep_cursor();
         self.focus_board(window, cx);
         cx.notify();
+    }
+
+    /// Leaves what is open for where it was opened from.
+    fn step_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.from_graph && matches!(self.view, View::Card(_)) {
+            self.open_graph(None, window, cx);
+        } else {
+            self.show_board(window, cx);
+        }
     }
 
     pub fn focus_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -655,7 +720,7 @@ impl Factory {
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let inside = self.member() && !matches!(self.view, View::Board);
         if inside {
-            self.show_board(window, cx);
+            self.step_out(window, cx);
         }
         inside
     }
@@ -790,6 +855,7 @@ impl Factory {
         let used = match &self.view {
             View::Board => self.board_key(key, plain, window, cx),
             View::Card(_) => self.card_key(key, plain, window, cx),
+            View::Graph => none && self.graph_key(key, keys.shift, window, cx),
             _ => false,
         };
         if used {
@@ -825,6 +891,8 @@ impl Factory {
     fn leave_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overriding.take().is_some() || self.picker.take().is_some() {
             self.problem = None;
+        } else if matches!(self.view, View::Graph) {
+            return self.leave_find(window, cx);
         } else if matches!(self.view, View::Board) {
             self.filter
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -837,8 +905,11 @@ impl Factory {
         if self.overriding.take().is_some() || self.picker.take().is_some() {
             self.problem = None;
         } else if self.attaching.take().is_none() {
+            if matches!(self.view, View::Graph) && self.graph_back(window, cx) {
+                return;
+            }
             if !matches!(self.view, View::Board) {
-                return self.show_board(window, cx);
+                return self.step_out(window, cx);
             }
             self.filter
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -911,13 +982,18 @@ impl Factory {
             );
         }
         if let Some(pending) = &self.overriding {
-            let text = format!("Mark “{}” done anyway?", pending.title).into();
+            let (text, confirm) = match &pending.purpose {
+                Purpose::Done { title, .. } => {
+                    (format!("Mark “{title}” done anyway?"), "Mark done")
+                }
+                Purpose::Settle { .. } => ("Settle this review?".to_owned(), "Settle"),
+            };
             rows.push(
-                line("factory-override", Tone::Warn, text, cx)
+                line("factory-override", Tone::Warn, text.into(), cx)
                     .child(div().w(px(280.)).child(Input::new(&pending.reason).small()))
                     .child(
-                        Self::button("override-confirm", "Mark done", cx, |this, window, cx| {
-                            this.send_override(window, cx)
+                        Self::button("override-confirm", confirm, cx, |this, window, cx| {
+                            this.send_reason(window, cx)
                         })
                         .primary()
                         .disabled(self.busy),
@@ -999,6 +1075,7 @@ impl Render for Factory {
                 View::New(_) => self.new_page(cx),
                 View::Organization(_) => self.organization_page(cx),
                 View::Rechecks => self.rechecks_page(cx),
+                View::Graph => self.graph_page(cx),
             },
             _ => self.gate(cx),
         };
